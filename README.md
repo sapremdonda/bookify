@@ -238,6 +238,18 @@ These examples also work on machines without a GPU. On Linux, install a software
 * `app/src/gpu.rs`: recover from device loss (driver reset, TDR).
 * `app/src/app.rs`: use an async file dialog.
 
-## Licenses
+## License
 
-The Bookify code is MIT OR Apache-2.0. PDFium is BSD-3-Clause / Apache-2.0; see `vendor/pdfium/LICENSE`, which `package-windows.ps1` copies into `dist/`.
+Bookify is licensed under either of
+
+* Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+* MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project by you, as defined in the Apache-2.0 license, shall be dual-licensed as above, without any additional terms or conditions.
+
+### Third-party components
+
+* **PDFium** (shipped as `pdfium.dll` in the release zip) is licensed under BSD-3-Clause / Apache-2.0. Its license text is included in the zip as `PDFIUM-LICENSE.txt`.
+* Rust crate dependencies keep their own licenses (mostly MIT and/or Apache-2.0); see `Cargo.lock` for the full list.
