@@ -41,7 +41,12 @@ powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 
 ### Downloads
 
-Every push to `main` triggers `.github/workflows/release.yml`. It runs the tests and clippy on a Windows runner, builds the release, and publishes a GitHub release named `v<version>-build.<N>` with **Bookify-windows-x64.zip** (`bookify.exe` + `pdfium.dll`). Builds are Windows x64 only.
+Every push to `main` triggers `.github/workflows/release.yml`. It runs the tests and clippy on a Windows runner, builds the release, and publishes a GitHub release named `v<version>-build.<N>` with two downloads (Windows x64 only):
+
+* **Bookify-Setup-x64.exe**: an installer wizard (Welcome, License, install location, Start-menu folder, options for a desktop shortcut and a PDF "Open with" entry, Finish with "Launch Bookify"). It installs per user into `%LOCALAPPDATA%\Programs\Bookify` without an admin prompt, so auto-updates can replace files. It shows up in *Settings → Apps* with an uninstaller. Uninstalling asks before deleting your library.
+* **Bookify-windows-x64.zip**: the portable version (`bookify.exe` + `pdfium.dll`).
+
+To build the installer locally, install [Inno Setup 6](https://jrsoftware.org/isdl.php) (`winget install JRSoftware.InnoSetup`) and run `scripts\package-windows.ps1`. The installer script is `installer/bookify.iss`. The icon and wizard images come from `assets/make_art.py`.
 
 ### Automatic updates
 

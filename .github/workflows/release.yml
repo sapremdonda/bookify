@@ -35,6 +35,13 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: Install Inno Setup
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed" }
+          }
+
       - name: Build release and package
         env:
           # Baked into the exe; the in-app updater compares it with release tags.
@@ -54,9 +61,12 @@ jobs:
 
           $subject
 
-          Download **Bookify-windows-x64.zip**, extract it anywhere, and run ``bookify.exe``. Keep ``pdfium.dll`` next to the exe.
+          **Bookify-Setup-x64.exe**: installer (no admin rights needed; installs to your user profile).
+          **Bookify-windows-x64.zip**: portable; extract anywhere writable and run ``bookify.exe`` (keep ``pdfium.dll`` next to it).
+
+          Installed copies update themselves on launch.
           "@
-          gh release create $tag "dist\Bookify-windows-x64.zip" `
+          gh release create $tag "dist\Bookify-Setup-x64.exe" "dist\Bookify-windows-x64.zip" `
             --target "${{ github.sha }}" `
             --title "Bookify $version (build ${{ github.run_number }}, $short)" `
             --notes $notes `
