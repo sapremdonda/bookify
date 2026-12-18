@@ -1,0 +1,5 @@
+# `cargo run` / `cargo test` look for PDFium in vendor/pdfium (populated by
+# scripts/fetch-pdfium.ps1 or scripts/fetch-pdfium.sh). An already-set
+# BOOKIFY_PDFIUM_DIR in your environment takes precedence.
+[env]
+BOOKIFY_PDFIUM_DIR = { value = "vendor/pdfium", relative = true }

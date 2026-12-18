@@ -1,0 +1,21 @@
+[package]
+name = "pdf_loader"
+description = "PDF → RGBA page bitmaps: PDFium backend, background render thread, rayon mip generation, LRU page cache."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["pdfium"]
+# Disable to build without the PDFium bindings (demo backend only).
+pdfium = ["dep:pdfium-render"]
+
+[dependencies]
+pdfium-render = { workspace = true, optional = true }
+rayon.workspace = true
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+lru.workspace = true
+thiserror.workspace = true
+log.workspace = true

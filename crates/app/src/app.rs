@@ -1,0 +1,842 @@
+//! winit application: event loop handler, input mapping, per-frame update and drawing.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use book_state::Library;
+use glam::Vec2;
+use pdf_loader::{EngineConfig, PdfEngine, PdfEvent, RasterizerFactory};
+use render_3d::{BookRenderer, BookScene, Camera, LightingMode, LightingState, TurnDir};
+use ui_hud::{BookView, Hud, HudAction, HudModel, RecentEntry};
+use winit::application::ApplicationHandler;
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::window::{Fullscreen, Window, WindowId};
+
+use crate::gpu::{Frame, Gpu};
+use crate::reader::Reader;
+
+/// Events posted to the winit loop from other threads.
+#[derive(Debug, Clone, Copy)]
+pub enum UserEvent {
+    /// The PDF engine has results waiting in its channel.
+    PdfWake,
+}
+
+pub struct Options {
+    pub open: Option<PathBuf>,
+    pub rasterizer: RasterizerFactory,
+    /// Keep the library in memory (used by `--demo` so fake books don't hit the shelf).
+    pub ephemeral_library: bool,
+}
+
+/// State that only exists once the window and GPU are up.
+struct Graphics {
+    window: Arc<Window>,
+    gpu: Gpu,
+    book: BookRenderer,
+    egui_ctx: egui::Context,
+    egui_state: egui_winit::State,
+    egui_renderer: egui_wgpu::Renderer,
+    /// egui texture updates not yet applied (kept across skipped frames, e.g. minimised).
+    egui_textures: egui::TexturesDelta,
+}
+
+#[derive(Default)]
+struct Pointer {
+    pos: Vec2,
+    /// Left button: where it went down and whether it became a page drag.
+    press: Option<Press>,
+    pan_last: Option<Vec2>,
+    scroll_accum: f32,
+}
+
+struct Press {
+    at: Vec2,
+    side: Option<TurnDir>,
+    grab_v: f32,
+    dragging: bool,
+    /// (time, world x) samples for flick velocity.
+    samples: Vec<(Instant, f32)>,
+}
+
+pub struct App {
+    engine: PdfEngine,
+    library: Library,
+    gfx: Option<Graphics>,
+    reader: Option<Reader>,
+    pending_open: Option<PathBuf>,
+    camera: Camera,
+    lighting: LightingState,
+    hud: Hud,
+    recent: Vec<RecentEntry>,
+    status: Option<(String, Instant)>,
+    pointer: Pointer,
+    modifiers: ModifiersState,
+    last_frame: Instant,
+    loading_pages: usize,
+    frame_ms: f32,
+}
+
+impl App {
+    pub fn new(proxy: EventLoopProxy<UserEvent>, options: Options) -> Self {
+        let engine = PdfEngine::start(options.rasterizer, EngineConfig::default(), move || {
+            let _ = proxy.send_event(UserEvent::PdfWake);
+        });
+        let db_path = crate::paths::library_db();
+        let library = if options.ephemeral_library {
+            Library::open_in_memory()
+        } else {
+            Library::open(&db_path)
+        }
+        .unwrap_or_else(|e| {
+            log::error!(
+                "could not open {}: {e}; using an in-memory library",
+                db_path.display()
+            );
+            Library::open_in_memory().expect("in-memory sqlite")
+        });
+        log::info!("library: {}", db_path.display());
+
+        let mut app = Self {
+            engine,
+            library,
+            gfx: None,
+            reader: None,
+            pending_open: None,
+            camera: Camera::new(Vec2::new(1280.0, 800.0)),
+            lighting: LightingState::new(LightingMode::WarmPaper),
+            hud: Hud::new(),
+            recent: Vec::new(),
+            status: None,
+            pointer: Pointer::default(),
+            modifiers: ModifiersState::empty(),
+            last_frame: Instant::now(),
+            loading_pages: 0,
+            frame_ms: 0.0,
+        };
+        app.refresh_recent();
+        if let Some(path) = options.open {
+            app.open_book(&path);
+        }
+        app
+    }
+
+    // ------------------------------------------------------------------ books
+
+    fn open_book(&mut self, path: &Path) {
+        log::info!("opening {}", path.display());
+        self.save_progress();
+        self.pending_open = Some(path.to_path_buf());
+        self.engine.open(path);
+        self.set_status(format!(
+            "Opening {}…",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ));
+    }
+
+    fn close_book(&mut self) {
+        self.save_progress();
+        self.reader = None;
+        if let Some(g) = &mut self.gfx {
+            g.book.clear_pages();
+            g.window.set_title("Bookify");
+        }
+        self.hud.shelf_open = true;
+    }
+
+    fn save_progress(&self) {
+        if let Some(r) = &self.reader {
+            if let Err(e) = self.library.set_progress(r.book_id, r.progress_page()) {
+                log::warn!("saving progress failed: {e}");
+            }
+        }
+    }
+
+    fn refresh_recent(&mut self) {
+        self.recent = self
+            .library
+            .recent_books(20)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|b| RecentEntry {
+                missing: !b.path.exists(),
+                path: b.path,
+                title: b.title,
+                page_count: b.page_count,
+                current_page: b.current_page,
+            })
+            .collect();
+    }
+
+    fn set_status(&mut self, msg: impl Into<String>) {
+        self.status = Some((msg.into(), Instant::now()));
+    }
+
+    fn pick_file(&mut self) {
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter("PDF documents", &["pdf"])
+            .set_title("Open a PDF");
+        if let Some(dir) = self
+            .reader
+            .as_ref()
+            .and_then(|r| r.info.path.parent().map(Path::to_path_buf))
+        {
+            dialog = dialog.set_directory(dir);
+        }
+        // Blocking native dialog; fine for a reader (nothing animates while it is open).
+        // TODO: switch to rfd::AsyncFileDialog if background page uploads should continue.
+        if let Some(path) = dialog.pick_file() {
+            self.open_book(&path);
+        }
+    }
+
+    fn handle_pdf_events(&mut self) {
+        let events: Vec<PdfEvent> = self.engine.poll().collect();
+        for ev in events {
+            match ev {
+                PdfEvent::BackendFailed(msg) => {
+                    self.set_status(format!("PDF engine unavailable: {msg}"))
+                }
+                PdfEvent::Opened(info) => {
+                    if self.pending_open.as_deref() != Some(info.path.as_path()) {
+                        continue; // superseded by a later open
+                    }
+                    self.pending_open = None;
+                    if let Some(g) = &mut self.gfx {
+                        g.book.clear_pages();
+                        g.window.set_title(&format!("{} — Bookify", info.title));
+                    }
+                    match Reader::new(info, &self.library) {
+                        Ok(reader) => {
+                            self.reader = Some(reader);
+                            self.status = None;
+                            self.hud.shelf_open = false;
+                            self.frame_camera();
+                            self.refresh_recent();
+                        }
+                        Err(e) => self.set_status(format!("Could not register book: {e}")),
+                    }
+                }
+                PdfEvent::OpenFailed { path, error, .. } => {
+                    if self.pending_open.as_deref() == Some(path.as_path()) {
+                        self.pending_open = None;
+                    }
+                    self.set_status(format!("Could not open {}: {error}", path.display()));
+                }
+                PdfEvent::PageReady(img) => {
+                    if let (Some(r), Some(g)) = (&self.reader, &mut self.gfx) {
+                        if img.doc == r.doc {
+                            g.book.upload_page(&g.gpu.device, &g.gpu.queue, &img);
+                        }
+                    }
+                }
+                PdfEvent::PageFailed { key, error, .. } => {
+                    log::warn!("page {} failed: {error}", key.page)
+                }
+            }
+        }
+    }
+
+    fn frame_camera(&mut self) {
+        if let Some(r) = &self.reader {
+            self.camera.frame_book(r.geometry().cover_half_extents());
+        }
+    }
+
+    // ------------------------------------------------------------------ HUD actions
+
+    fn apply(&mut self, action: HudAction) {
+        match action {
+            HudAction::OpenFileDialog => self.pick_file(),
+            HudAction::OpenRecent(p) => self.open_book(&p),
+            HudAction::ForgetRecent(p) => {
+                if let Some(b) = self
+                    .library
+                    .recent_books(100)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|b| b.path == p)
+                {
+                    let _ = self.library.forget_book(b.id);
+                }
+                self.refresh_recent();
+            }
+            HudAction::CloseBook => self.close_book(),
+            HudAction::GoToPage(p) => {
+                if let Some(r) = &mut self.reader {
+                    r.go_to_page(p);
+                }
+            }
+            HudAction::NextPage => self.flip(TurnDir::Forward),
+            HudAction::PrevPage => self.flip(TurnDir::Backward),
+            HudAction::ResetView => self.camera.reset(),
+            HudAction::Zoom(f) => {
+                let centre = self.camera.viewport() * 0.5;
+                self.camera.zoom_at(f, centre);
+            }
+            HudAction::ToggleBookmark => self.toggle_bookmark(),
+            HudAction::SaveNote { page, text } => {
+                if let Some(r) = &mut self.reader {
+                    if let Err(e) = self.library.save_note(r.book_id, page, &text) {
+                        self.status = Some((format!("Saving note failed: {e}"), Instant::now()));
+                    }
+                    let _ = r.reload_annotations(&self.library);
+                }
+            }
+            HudAction::ToggleLighting => self.lighting.set_mode(self.lighting.mode().toggled()),
+            HudAction::DismissStatus => self.status = None,
+        }
+    }
+
+    fn flip(&mut self, dir: TurnDir) {
+        if let Some(r) = &mut self.reader {
+            r.turner.flip(dir);
+        }
+    }
+
+    fn toggle_bookmark(&mut self) {
+        if let Some(r) = &mut self.reader {
+            if let Err(e) = r.toggle_bookmark(&self.library) {
+                self.status = Some((format!("Bookmark failed: {e}"), Instant::now()));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ input
+
+    fn on_key(&mut self, event: &KeyEvent) {
+        if event.state != ElementState::Pressed {
+            return;
+        }
+        let ctrl = self.modifiers.control_key();
+        match &event.logical_key {
+            Key::Named(NamedKey::ArrowRight | NamedKey::PageDown | NamedKey::Space) => {
+                self.flip(TurnDir::Forward)
+            }
+            Key::Named(NamedKey::ArrowLeft | NamedKey::PageUp | NamedKey::Backspace) => {
+                self.flip(TurnDir::Backward)
+            }
+            Key::Named(NamedKey::Home) => self.apply(HudAction::GoToPage(0)),
+            Key::Named(NamedKey::End) => {
+                if let Some(n) = self.reader.as_ref().map(|r| r.info.page_count) {
+                    self.apply(HudAction::GoToPage(n.saturating_sub(1)));
+                }
+            }
+            Key::Named(NamedKey::F11) => {
+                if let Some(g) = &self.gfx {
+                    let fs = g.window.fullscreen().is_some();
+                    g.window
+                        .set_fullscreen((!fs).then_some(Fullscreen::Borderless(None)));
+                }
+            }
+            Key::Named(NamedKey::Escape) => {
+                if let Some(g) = self
+                    .gfx
+                    .as_ref()
+                    .filter(|g| g.window.fullscreen().is_some())
+                {
+                    g.window.set_fullscreen(None);
+                } else if self.hud.sidebar_open || self.hud.help_open {
+                    self.hud.sidebar_open = false;
+                    self.hud.help_open = false;
+                } else if self.reader.is_some() {
+                    self.hud.shelf_open = false;
+                }
+            }
+            Key::Character(c) => match c.as_str() {
+                "o" | "O" if ctrl => self.pick_file(),
+                "b" | "B" => self.toggle_bookmark(),
+                "l" | "L" => self.apply(HudAction::ToggleLighting),
+                "h" | "H" => self.hud.visible = !self.hud.visible,
+                "0" => self.camera.reset(),
+                "+" | "=" => self.apply(HudAction::Zoom(0.8)),
+                "-" | "_" => self.apply(HudAction::Zoom(1.25)),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    /// Book-plane point under the cursor, and which page (if any) it is on.
+    fn pick(&self, px: Vec2) -> Option<(Vec2, Option<TurnDir>, f32)> {
+        let r = self.reader.as_ref()?;
+        let g = r.geometry();
+        let p = self
+            .camera
+            .pick_plane(px, (g.left_top() + g.right_top()) * 0.5)?;
+        let on_page = p.x.abs() <= g.page_w && p.y.abs() <= g.page_h * 0.5;
+        let side = on_page.then_some(if p.x >= 0.0 {
+            TurnDir::Forward
+        } else {
+            TurnDir::Backward
+        });
+        let grab_v = (p.y / g.page_h + 0.5).clamp(0.0, 1.0);
+        Some((p, side, grab_v))
+    }
+
+    fn on_mouse_button(&mut self, button: MouseButton, state: ElementState) {
+        match (button, state) {
+            (MouseButton::Left, ElementState::Pressed) => {
+                let (side, grab_v) = self
+                    .pick(self.pointer.pos)
+                    .map(|(_, s, v)| (s, v))
+                    .unwrap_or((None, 0.5));
+                self.pointer.press = Some(Press {
+                    at: self.pointer.pos,
+                    side,
+                    grab_v,
+                    dragging: false,
+                    samples: Vec::new(),
+                });
+            }
+            (MouseButton::Left, ElementState::Released) => {
+                let Some(press) = self.pointer.press.take() else {
+                    return;
+                };
+                let Some(r) = &mut self.reader else { return };
+                if press.dragging {
+                    r.turner.release(flick_velocity(&press.samples));
+                } else if let Some(dir) = press.side {
+                    // Plain click on a page flips it.
+                    r.turner.flip(dir);
+                }
+            }
+            (MouseButton::Right | MouseButton::Middle, ElementState::Pressed) => {
+                self.pointer.pan_last = Some(self.pointer.pos)
+            }
+            (MouseButton::Right | MouseButton::Middle, ElementState::Released) => {
+                self.pointer.pan_last = None
+            }
+            _ => {}
+        }
+    }
+
+    fn on_cursor_moved(&mut self, pos: Vec2) {
+        self.pointer.pos = pos;
+        if let Some(last) = self.pointer.pan_last {
+            self.camera.pan_pixels(pos - last);
+            self.pointer.pan_last = Some(pos);
+        }
+        let world = self.pick(pos).map(|(p, _, _)| p);
+        let (Some(press), Some(r)) = (&mut self.pointer.press, &mut self.reader) else {
+            return;
+        };
+        if !press.dragging && press.at.distance(pos) > 6.0 {
+            if let Some(side) = press.side {
+                press.dragging = r.turner.begin_drag(side, press.grab_v);
+            }
+        }
+        if press.dragging {
+            if let Some(w) = world {
+                r.turner.drag_to(w.x, &r.geometry());
+                press.samples.push((Instant::now(), w.x));
+                if press.samples.len() > 8 {
+                    press.samples.remove(0);
+                }
+            }
+        }
+    }
+
+    fn on_wheel(&mut self, delta: MouseScrollDelta) {
+        let lines = match delta {
+            MouseScrollDelta::LineDelta(_, y) => y,
+            MouseScrollDelta::PixelDelta(p) => p.y as f32 / 60.0,
+        };
+        if self.modifiers.control_key() {
+            self.camera.zoom_at(0.88f32.powf(lines), self.pointer.pos);
+            return;
+        }
+        self.pointer.scroll_accum += lines;
+        while self.pointer.scroll_accum >= 1.0 {
+            self.pointer.scroll_accum -= 1.0;
+            self.flip(TurnDir::Backward);
+        }
+        while self.pointer.scroll_accum <= -1.0 {
+            self.pointer.scroll_accum += 1.0;
+            self.flip(TurnDir::Forward);
+        }
+    }
+
+    // ------------------------------------------------------------------ frame
+
+    fn is_animating(&self) -> bool {
+        self.reader.as_ref().is_some_and(|r| !r.turner.is_idle())
+            || !self.camera.is_settled()
+            || self.loading_pages > 0
+    }
+
+    fn redraw(&mut self) {
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f32().min(0.1);
+        self.last_frame = now;
+        self.frame_ms = self.frame_ms * 0.9 + dt * 1000.0 * 0.1;
+
+        self.handle_pdf_events();
+
+        // Advance animations.
+        if let Some(r) = &mut self.reader {
+            if r.turner.update(dt).is_some_and(|s| s.turned) {
+                self.hud.on_spread_changed();
+                if let Err(e) = self.library.set_progress(r.book_id, r.progress_page()) {
+                    log::warn!("saving progress failed: {e}");
+                }
+            }
+        }
+        self.camera.update(dt);
+        let lighting_busy = self.lighting.update(dt);
+        if let Some((_, at)) = &self.status {
+            if at.elapsed() > Duration::from_secs(8) && self.pending_open.is_none() {
+                self.status = None;
+            }
+        }
+
+        let Some(g) = &mut self.gfx else { return };
+        let (w, h) = g.gpu.size();
+        self.camera.set_viewport(Vec2::new(w as f32, h as f32));
+
+        // Ask the PDF engine for whatever the current view needs.
+        if let Some(r) = &mut self.reader {
+            let max_tex = g.gpu.device.limits().max_texture_dimension_2d;
+            let tier = r.wanted_tier(&self.camera, max_tex);
+            self.loading_pages = r.schedule(&self.engine, g.book.textures(), tier);
+        } else {
+            self.loading_pages = 0;
+        }
+
+        // ---- HUD
+        let raw = g.egui_state.take_egui_input(&g.window);
+        let (gpu_pages, gpu_bytes) = g.book.textures().stats();
+        let (ram_pages, ram_bytes) = self.engine.cache_stats();
+        let diagnostics = format!(
+            "{} · {:.1} ms/frame · GPU cache {} pages / {} MiB · RAM cache {} pages / {} MiB",
+            g.gpu.adapter_info.name,
+            self.frame_ms,
+            gpu_pages,
+            gpu_bytes >> 20,
+            ram_pages,
+            ram_bytes >> 20
+        );
+        let book_view = self.reader.as_ref().map(|r| {
+            let (left, right) = r.visible_pages();
+            BookView {
+                title: &r.info.title,
+                page_count: r.info.page_count,
+                left,
+                right,
+                toc: &r.toc,
+                bookmarks: &r.bookmarks,
+                notes: &r.notes,
+                bookmarked: r.is_bookmarked(),
+                loading_pages: self.loading_pages,
+            }
+        });
+        let model = HudModel {
+            book: book_view,
+            recent: &self.recent,
+            night: self.lighting.mode() == LightingMode::Night,
+            status: self.status.as_ref().map(|(s, _)| s.as_str()),
+            diagnostics: &diagnostics,
+        };
+        let hud = &mut self.hud;
+        let mut actions = Vec::new();
+        let full_output = g.egui_ctx.run_ui(raw, |ui| actions = hud.ui(ui, &model));
+        g.egui_state
+            .handle_platform_output(&g.window, full_output.platform_output);
+        g.egui_textures.append(full_output.textures_delta);
+        let egui_wants_repaint = full_output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .is_some_and(|v| v.repaint_delay.is_zero());
+
+        // ---- Draw
+        if let Frame::Ready(frame) = g.gpu.acquire() {
+            // UI draws to the swap-chain's own format; the book through an sRGB view.
+            let view = frame
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            let scene_view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(g.gpu.scene_format),
+                ..Default::default()
+            });
+            let mut encoder =
+                g.gpu
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("frame"),
+                    });
+
+            if let Some(r) = &self.reader {
+                let (left, right, turning) = r.slots();
+                let scene = BookScene {
+                    camera: &self.camera,
+                    lighting: self.lighting.params(),
+                    geometry: r.geometry(),
+                    left,
+                    right,
+                    turning,
+                };
+                g.book.render(
+                    &g.gpu.device,
+                    &g.gpu.queue,
+                    &mut encoder,
+                    &scene_view,
+                    (w, h),
+                    &scene,
+                );
+            } else {
+                clear(&mut encoder, &scene_view, self.lighting.params().background);
+            }
+
+            let ppp = full_output.pixels_per_point;
+            let jobs = g.egui_ctx.tessellate(full_output.shapes, ppp);
+            let mut textures = std::mem::take(&mut g.egui_textures);
+            for (id, deltas) in textures.set.drain() {
+                for delta in deltas {
+                    g.egui_renderer
+                        .update_texture(&g.gpu.device, &g.gpu.queue, id, &delta);
+                }
+            }
+            let screen = egui_wgpu::ScreenDescriptor {
+                size_in_pixels: [w, h],
+                pixels_per_point: ppp,
+            };
+            let extra = g.egui_renderer.update_buffers(
+                &g.gpu.device,
+                &g.gpu.queue,
+                &mut encoder,
+                &jobs,
+                &screen,
+            );
+            {
+                let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("egui"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                g.egui_renderer
+                    .render(&mut pass.forget_lifetime(), &jobs, &screen);
+            }
+            g.gpu
+                .queue
+                .submit(extra.into_iter().chain([encoder.finish()]));
+            g.window.pre_present_notify();
+            g.gpu.queue.present(frame);
+            for id in std::mem::take(&mut textures.free) {
+                g.egui_renderer.free_texture(&id);
+            }
+        }
+
+        for a in actions {
+            self.apply(a);
+        }
+
+        if self.is_animating() || lighting_busy || egui_wants_repaint {
+            if let Some(g) = &self.gfx {
+                g.window.request_redraw();
+            }
+        }
+    }
+}
+
+fn clear(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, c: glam::Vec3) {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("clear"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color {
+                    r: c.x as f64,
+                    g: c.y as f64,
+                    b: c.z as f64,
+                    a: 1.0,
+                }),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+}
+
+/// World-x velocity over the last ~100 ms of a drag.
+fn flick_velocity(samples: &[(Instant, f32)]) -> f32 {
+    let Some(&(t1, x1)) = samples.last() else {
+        return 0.0;
+    };
+    let Some(&(t0, x0)) = samples
+        .iter()
+        .find(|(t, _)| t1.duration_since(*t) < Duration::from_millis(100))
+    else {
+        return 0.0;
+    };
+    let dt = t1.duration_since(t0).as_secs_f32();
+    if dt < 1e-3 {
+        0.0
+    } else {
+        (x1 - x0) / dt
+    }
+}
+
+impl ApplicationHandler<UserEvent> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gfx.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title("Bookify")
+            .with_inner_size(winit::dpi::LogicalSize::new(1360.0, 860.0))
+            .with_min_inner_size(winit::dpi::LogicalSize::new(640.0, 420.0));
+        let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
+                Box::new(event_loop.owned_display_handle()),
+            ));
+        let gpu = match Gpu::new(&instance, window.clone()) {
+            Ok(gpu) => gpu,
+            Err(e) => {
+                log::error!("{e:#}");
+                rfd::MessageDialog::new()
+                    .set_title("Bookify")
+                    .set_description(format!("Could not initialise graphics:\n{e:#}"))
+                    .show();
+                event_loop.exit();
+                return;
+            }
+        };
+
+        let book = BookRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            gpu.scene_format,
+            gpu.msaa_samples,
+            512 << 20,
+        );
+        let egui_ctx = egui::Context::default();
+        let egui_state = egui_winit::State::new(
+            egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            window.theme(),
+            Some(gpu.device.limits().max_texture_dimension_2d as usize),
+        );
+        let egui_renderer = egui_wgpu::Renderer::new(
+            &gpu.device,
+            gpu.config.format,
+            egui_wgpu::RendererOptions::default(),
+        );
+
+        let size = window.inner_size();
+        self.camera
+            .set_viewport(Vec2::new(size.width as f32, size.height as f32));
+        self.gfx = Some(Graphics {
+            window,
+            gpu,
+            book,
+            egui_ctx,
+            egui_state,
+            egui_renderer,
+            egui_textures: Default::default(),
+        });
+        self.frame_camera();
+        self.camera.snap();
+        self.last_frame = Instant::now();
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::PdfWake => {
+                if let Some(g) = &self.gfx {
+                    g.window.request_redraw();
+                }
+            }
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let Some(g) = &mut self.gfx else { return };
+        let response = g.egui_state.on_window_event(&g.window, &event);
+        if response.repaint {
+            g.window.request_redraw();
+        }
+        let egui_pointer =
+            g.egui_ctx.egui_wants_pointer_input() || g.egui_ctx.is_pointer_over_egui();
+        let egui_keyboard = g.egui_ctx.egui_wants_keyboard_input();
+        let window = g.window.clone();
+
+        match event {
+            WindowEvent::CloseRequested => {
+                self.save_progress();
+                event_loop.exit();
+            }
+            WindowEvent::Resized(size) => {
+                g.gpu.resize(size.width, size.height);
+                self.camera.set_viewport(Vec2::new(
+                    size.width.max(1) as f32,
+                    size.height.max(1) as f32,
+                ));
+                window.request_redraw();
+            }
+            WindowEvent::RedrawRequested => self.redraw(),
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::DroppedFile(path) => {
+                if path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+                {
+                    self.open_book(&path);
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } if !egui_keyboard && !response.consumed => {
+                self.on_key(&event);
+                window.request_redraw();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.on_cursor_moved(Vec2::new(position.x as f32, position.y as f32));
+                if self.pointer.press.is_some() || self.pointer.pan_last.is_some() {
+                    window.request_redraw();
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                // Releases always go to the book so a drag that ends over the HUD still finishes.
+                if state == ElementState::Released || !egui_pointer {
+                    self.on_mouse_button(button, state);
+                    window.request_redraw();
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } if !egui_pointer => {
+                self.on_wheel(delta);
+                window.request_redraw();
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Sleep until the next input / PDF result; animations re-request redraws themselves.
+        event_loop.set_control_flow(ControlFlow::Wait);
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.save_progress();
+    }
+}

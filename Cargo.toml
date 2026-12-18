@@ -1,0 +1,65 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/app",
+    "crates/pdf_loader",
+    "crates/render_3d",
+    "crates/book_state",
+    "crates/ui_hud",
+]
+default-members = ["crates/app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/sapremdonda/bookify"
+
+[workspace.dependencies]
+# --- internal crates ---
+pdf_loader = { path = "crates/pdf_loader" }
+render_3d  = { path = "crates/render_3d" }
+book_state = { path = "crates/book_state" }
+ui_hud     = { path = "crates/ui_hud" }
+
+# --- windowing / GPU (versions pinned to what egui 0.38 is built against) ---
+wgpu       = "30.0.2"
+winit      = "0.30.13"
+egui       = { version = "0.38.1", features = ["default_fonts", "monochrome_emoji_fonts"] }
+egui-wgpu  = { version = "0.38.1", features = ["winit"] }
+egui-winit = "0.38.1"
+pollster   = "1.0.3"
+
+# --- PDF ---
+pdfium-render = { version = "0.9.7", default-features = false, features = ["pdfium_latest", "thread_safe"] }
+
+# --- storage ---
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+
+# --- concurrency / caching ---
+rayon             = "1.12.0"
+crossbeam-channel = "0.5.17"
+lru               = "0.19.2"
+parking_lot       = "0.12.5"
+
+# --- math / bytes ---
+glam     = { version = "0.34.3", features = ["bytemuck"] }
+bytemuck = { version = "1.25.2", features = ["derive"] }
+
+# --- misc ---
+rfd         = "0.18.0"
+directories = "6.0.0"
+anyhow      = "1.0.105"
+thiserror   = "2.0.21"
+log         = "0.4.35"
+env_logger  = "0.11.13"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# Keep image/pixel-crunching code fast in debug builds too.
+[profile.dev.package."*"]
+opt-level = 2

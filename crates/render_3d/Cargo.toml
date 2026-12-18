@@ -1,0 +1,18 @@
+[package]
+name = "render_3d"
+description = "wgpu renderer for the 3D book: geometry, page-curl mesh, turn state machine, camera, lighting, GPU texture cache."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+pdf_loader.workspace = true
+wgpu.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+lru.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+pollster.workspace = true

@@ -1,0 +1,658 @@
+use std::path::PathBuf;
+
+use egui::{Align2, Color32, CornerRadius, Frame, Key, Margin, RichText, Ui, Vec2};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TocItem {
+    pub title: String,
+    pub page: Option<u32>,
+    pub depth: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecentEntry {
+    pub path: PathBuf,
+    pub title: String,
+    pub page_count: u32,
+    pub current_page: u32,
+    pub missing: bool,
+}
+
+/// The open book as the HUD sees it. Page numbers are 0-based internally and shown 1-based.
+#[derive(Debug, Clone, Copy)]
+pub struct BookView<'a> {
+    pub title: &'a str,
+    pub page_count: u32,
+    pub left: Option<u32>,
+    pub right: Option<u32>,
+    pub toc: &'a [TocItem],
+    pub bookmarks: &'a [(u32, String)],
+    pub notes: &'a [(u32, String)],
+    pub bookmarked: bool,
+    pub loading_pages: usize,
+}
+
+impl BookView<'_> {
+    fn primary_page(&self) -> u32 {
+        self.left.or(self.right).unwrap_or(0)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HudModel<'a> {
+    pub book: Option<BookView<'a>>,
+    pub recent: &'a [RecentEntry],
+    pub night: bool,
+    /// One-line status / error message shown as a toast.
+    pub status: Option<&'a str>,
+    /// Small diagnostic line (cache sizes, fps) shown in the help window.
+    pub diagnostics: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum HudAction {
+    OpenFileDialog,
+    OpenRecent(PathBuf),
+    ForgetRecent(PathBuf),
+    CloseBook,
+    GoToPage(u32),
+    NextPage,
+    PrevPage,
+    ResetView,
+    Zoom(f32),
+    ToggleBookmark,
+    SaveNote { page: u32, text: String },
+    ToggleLighting,
+    DismissStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SidebarTab {
+    #[default]
+    Contents,
+    Bookmarks,
+    Notes,
+}
+
+/// Persistent HUD widget state (text buffers, open panels).
+#[derive(Debug, Default)]
+pub struct Hud {
+    pub visible: bool,
+    pub sidebar_open: bool,
+    pub tab: SidebarTab,
+    pub shelf_open: bool,
+    pub help_open: bool,
+    page_input: String,
+    /// Page whose note is in the editor, and its text.
+    note_page: Option<u32>,
+    note_text: String,
+    note_dirty: bool,
+}
+
+fn overlay_frame(night: bool) -> Frame {
+    let fill = if night {
+        Color32::from_rgba_unmultiplied(18, 16, 14, 225)
+    } else {
+        Color32::from_rgba_unmultiplied(250, 246, 238, 235)
+    };
+    Frame::new()
+        .fill(fill)
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 8))
+}
+
+impl Hud {
+    pub fn new() -> Self {
+        Self {
+            visible: true,
+            shelf_open: true,
+            ..Default::default()
+        }
+    }
+
+    /// Whether any text field is focused (the app should not treat keys as navigation).
+    pub fn wants_keyboard(ctx: &egui::Context) -> bool {
+        ctx.egui_wants_keyboard_input()
+    }
+
+    /// Notify the HUD that the visible spread changed so the note editor follows it.
+    pub fn on_spread_changed(&mut self) {
+        if !self.note_dirty {
+            self.note_page = None;
+        }
+    }
+
+    pub fn ui(&mut self, ui: &mut Ui, model: &HudModel<'_>) -> Vec<HudAction> {
+        let mut actions = Vec::new();
+        let ctx = ui.ctx().clone();
+        ctx.set_theme(if model.night {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        });
+
+        if let Some(msg) = model.status {
+            egui::Area::new(egui::Id::unique("hud_status"))
+                .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 56.0))
+                .show(&ctx, |ui| {
+                    overlay_frame(model.night).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(msg);
+                            if ui.small_button("✕").clicked() {
+                                actions.push(HudAction::DismissStatus);
+                            }
+                        });
+                    });
+                });
+        }
+
+        if !self.visible {
+            return actions;
+        }
+
+        self.top_bar(&ctx, model, &mut actions);
+        match model.book {
+            Some(book) => {
+                self.bottom_bar(&ctx, model.night, &book, &mut actions);
+                if self.sidebar_open {
+                    self.sidebar(&ctx, model.night, &book, &mut actions);
+                }
+            }
+            None => self.shelf_open = true,
+        }
+        if self.shelf_open {
+            self.shelf(&ctx, model, &mut actions);
+        }
+        if self.help_open {
+            self.help(&ctx, model);
+        }
+        actions
+    }
+
+    fn top_bar(&mut self, ctx: &egui::Context, model: &HudModel<'_>, actions: &mut Vec<HudAction>) {
+        egui::Area::new(egui::Id::unique("hud_top_bar"))
+            .anchor(Align2::LEFT_TOP, Vec2::new(10.0, 10.0))
+            .show(ctx, |ui| {
+                overlay_frame(model.night).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button("📂 Open…")
+                            .on_hover_text("Open a PDF (Ctrl+O)")
+                            .clicked()
+                        {
+                            actions.push(HudAction::OpenFileDialog);
+                        }
+                        ui.toggle_value(&mut self.shelf_open, "📚 Shelf");
+                        if let Some(book) = &model.book {
+                            ui.separator();
+                            ui.label(RichText::new(book.title).strong());
+                            ui.separator();
+                            ui.toggle_value(&mut self.sidebar_open, "☰ Contents & notes");
+                            let mark = if book.bookmarked {
+                                "🔖 Bookmarked"
+                            } else {
+                                "🔖 Bookmark"
+                            };
+                            if ui
+                                .selectable_label(book.bookmarked, mark)
+                                .on_hover_text("B")
+                                .clicked()
+                            {
+                                actions.push(HudAction::ToggleBookmark);
+                            }
+                        }
+                        ui.separator();
+                        let light = if model.night { "☀ Day" } else { "🌙 Night" };
+                        if ui
+                            .button(light)
+                            .on_hover_text("Toggle reading light (L)")
+                            .clicked()
+                        {
+                            actions.push(HudAction::ToggleLighting);
+                        }
+                        if ui
+                            .button("➖")
+                            .on_hover_text("Zoom out (Ctrl+wheel / −)")
+                            .clicked()
+                        {
+                            actions.push(HudAction::Zoom(1.25));
+                        }
+                        if ui.button("⟲").on_hover_text("Reset view (0)").clicked() {
+                            actions.push(HudAction::ResetView);
+                        }
+                        if ui
+                            .button("➕")
+                            .on_hover_text("Zoom in (Ctrl+wheel / +)")
+                            .clicked()
+                        {
+                            actions.push(HudAction::Zoom(0.8));
+                        }
+                        ui.toggle_value(&mut self.help_open, "❓");
+                    });
+                });
+            });
+    }
+
+    fn bottom_bar(
+        &mut self,
+        ctx: &egui::Context,
+        night: bool,
+        book: &BookView<'_>,
+        actions: &mut Vec<HudAction>,
+    ) {
+        egui::Area::new(egui::Id::unique("hud_bottom_bar"))
+            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -12.0))
+            .show(ctx, |ui| {
+                overlay_frame(night).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(book.primary_page() > 0, egui::Button::new("⏮"))
+                            .clicked()
+                        {
+                            actions.push(HudAction::GoToPage(0));
+                        }
+                        if ui
+                            .button("◀")
+                            .on_hover_text("Previous (←, PgUp, wheel up)")
+                            .clicked()
+                        {
+                            actions.push(HudAction::PrevPage);
+                        }
+
+                        let shown = match (book.left, book.right) {
+                            (Some(l), Some(r)) => format!("{}–{}", l + 1, r + 1),
+                            (Some(p), None) | (None, Some(p)) => format!("{}", p + 1),
+                            (None, None) => "–".into(),
+                        };
+                        ui.label(format!("{shown} / {}", book.page_count));
+
+                        let mut page = book.primary_page() + 1;
+                        let max = book.page_count.max(1);
+                        let slider =
+                            ui.add(egui::Slider::new(&mut page, 1..=max).show_value(false));
+                        if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
+                            actions.push(HudAction::GoToPage(page - 1));
+                        }
+
+                        if ui
+                            .button("▶")
+                            .on_hover_text("Next (→, PgDn, Space, wheel down)")
+                            .clicked()
+                        {
+                            actions.push(HudAction::NextPage);
+                        }
+                        if ui
+                            .add_enabled(
+                                book.primary_page() + 2 < book.page_count,
+                                egui::Button::new("⏭"),
+                            )
+                            .clicked()
+                        {
+                            actions.push(HudAction::GoToPage(book.page_count.saturating_sub(1)));
+                        }
+                        ui.separator();
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(&mut self.page_input)
+                                .desired_width(48.0)
+                                .hint_text("page"),
+                        );
+                        let submit = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        if (ui.button("Go").clicked() || submit) && !self.page_input.is_empty() {
+                            if let Ok(p) = self.page_input.trim().parse::<u32>() {
+                                actions.push(HudAction::GoToPage(p.clamp(1, max) - 1));
+                            }
+                            self.page_input.clear();
+                        }
+                        if book.loading_pages > 0 {
+                            ui.spinner();
+                        }
+                    });
+                });
+            });
+    }
+
+    fn sidebar(
+        &mut self,
+        ctx: &egui::Context,
+        night: bool,
+        book: &BookView<'_>,
+        actions: &mut Vec<HudAction>,
+    ) {
+        egui::Window::new("Reading tools")
+            .anchor(Align2::RIGHT_TOP, Vec2::new(-10.0, 60.0))
+            .default_width(300.0)
+            .default_size(Vec2::new(300.0, 460.0))
+            .resizable(true)
+            .collapsible(false)
+            .frame(overlay_frame(night))
+            .open(&mut self.sidebar_open.clone())
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.tab, SidebarTab::Contents, "Contents");
+                    ui.selectable_value(
+                        &mut self.tab,
+                        SidebarTab::Bookmarks,
+                        format!("Bookmarks ({})", book.bookmarks.len()),
+                    );
+                    ui.selectable_value(
+                        &mut self.tab,
+                        SidebarTab::Notes,
+                        format!("Notes ({})", book.notes.len()),
+                    );
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.tab {
+                        SidebarTab::Contents => Self::contents(ui, book, actions),
+                        SidebarTab::Bookmarks => Self::bookmarks(ui, book, actions),
+                        SidebarTab::Notes => self.notes(ui, book, actions),
+                    });
+            });
+    }
+
+    fn contents(ui: &mut Ui, book: &BookView<'_>, actions: &mut Vec<HudAction>) {
+        if book.toc.is_empty() {
+            ui.weak("This PDF has no outline. Use the page slider or the page box below.");
+            return;
+        }
+        let current = book.primary_page();
+        for item in book.toc {
+            ui.horizontal(|ui| {
+                ui.add_space(item.depth as f32 * 14.0);
+                let here = item
+                    .page
+                    .is_some_and(|p| p <= current + 1 && p + 1 >= current);
+                let label = match item.page {
+                    Some(p) => format!("{}  ·  p. {}", item.title, p + 1),
+                    None => item.title.clone(),
+                };
+                let resp =
+                    ui.add_enabled(item.page.is_some(), egui::Button::selectable(here, label));
+                if let (true, Some(p)) = (resp.clicked(), item.page) {
+                    actions.push(HudAction::GoToPage(p));
+                }
+            });
+        }
+    }
+
+    fn bookmarks(ui: &mut Ui, book: &BookView<'_>, actions: &mut Vec<HudAction>) {
+        if book.bookmarks.is_empty() {
+            ui.weak("No bookmarks yet. Press B or the 🔖 button to bookmark the current spread.");
+        }
+        for (page, label) in book.bookmarks {
+            let text = if label.is_empty() {
+                format!("Page {}", page + 1)
+            } else {
+                format!("p. {} — {label}", page + 1)
+            };
+            if ui.button(text).clicked() {
+                actions.push(HudAction::GoToPage(*page));
+            }
+        }
+    }
+
+    fn notes(&mut self, ui: &mut Ui, book: &BookView<'_>, actions: &mut Vec<HudAction>) {
+        let visible: Vec<u32> = [book.left, book.right].into_iter().flatten().collect();
+        if self
+            .note_page
+            .is_none_or(|p| !visible.contains(&p) && !self.note_dirty)
+        {
+            self.note_page = visible.first().copied();
+            self.note_text = self
+                .note_page
+                .and_then(|p| find_note(book, p))
+                .unwrap_or_default();
+            self.note_dirty = false;
+        }
+
+        ui.horizontal(|ui| {
+            ui.label("Note for page:");
+            for p in &visible {
+                let has = find_note(book, *p).is_some();
+                let label = format!("{}{}", p + 1, if has { " ✎" } else { "" });
+                if ui
+                    .selectable_label(self.note_page == Some(*p), label)
+                    .clicked()
+                    && self.note_page != Some(*p)
+                {
+                    self.note_page = Some(*p);
+                    self.note_text = find_note(book, *p).unwrap_or_default();
+                    self.note_dirty = false;
+                }
+            }
+        });
+        if let Some(page) = self.note_page {
+            let edit = ui.add(
+                egui::TextEdit::multiline(&mut self.note_text)
+                    .desired_rows(6)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Write a note for this page…"),
+            );
+            if edit.changed() {
+                self.note_dirty = true;
+            }
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(self.note_dirty, egui::Button::new("💾 Save"))
+                    .clicked()
+                {
+                    actions.push(HudAction::SaveNote {
+                        page,
+                        text: self.note_text.clone(),
+                    });
+                    self.note_dirty = false;
+                }
+                if ui.button("🗑 Delete").clicked() {
+                    actions.push(HudAction::SaveNote {
+                        page,
+                        text: String::new(),
+                    });
+                    self.note_text.clear();
+                    self.note_dirty = false;
+                }
+                if self.note_dirty {
+                    ui.weak("unsaved");
+                }
+            });
+        }
+        ui.separator();
+        ui.label(RichText::new("All notes").strong());
+        if book.notes.is_empty() {
+            ui.weak("No notes yet.");
+        }
+        for (page, body) in book.notes {
+            let first_line = body.lines().next().unwrap_or("");
+            let preview: String = first_line.chars().take(60).collect();
+            if ui.button(format!("p. {} — {preview}", page + 1)).clicked() {
+                actions.push(HudAction::GoToPage(*page));
+            }
+        }
+    }
+
+    fn shelf(&mut self, ctx: &egui::Context, model: &HudModel<'_>, actions: &mut Vec<HudAction>) {
+        let mut open = self.shelf_open;
+        egui::Window::new("📚 Recent books")
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(420.0)
+            .collapsible(false)
+            .resizable(false)
+            .frame(overlay_frame(model.night))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                if ui.button("📂 Open a PDF from disk…").clicked() {
+                    actions.push(HudAction::OpenFileDialog);
+                }
+                ui.separator();
+                if model.recent.is_empty() {
+                    ui.weak("Books you open appear here with your reading progress.");
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        for entry in model.recent {
+                            ui.horizontal(|ui| {
+                                let pct = if entry.page_count > 0 {
+                                    100.0 * (entry.current_page + 1) as f32
+                                        / entry.page_count as f32
+                                } else {
+                                    0.0
+                                };
+                                let label = format!(
+                                    "{}   ·  p. {}/{}  ({pct:.0}%)",
+                                    entry.title,
+                                    entry.current_page + 1,
+                                    entry.page_count
+                                );
+                                let resp = ui.add_enabled(!entry.missing, egui::Button::new(label));
+                                let resp = resp.on_hover_text(entry.path.display().to_string());
+                                if resp.clicked() {
+                                    actions.push(HudAction::OpenRecent(entry.path.clone()));
+                                }
+                                if entry.missing {
+                                    ui.weak("(file missing)");
+                                }
+                                if ui
+                                    .small_button("✕")
+                                    .on_hover_text("Remove from shelf")
+                                    .clicked()
+                                {
+                                    actions.push(HudAction::ForgetRecent(entry.path.clone()));
+                                }
+                            });
+                        }
+                    });
+                if model.book.is_some() {
+                    ui.separator();
+                    if ui.button("Close current book").clicked() {
+                        actions.push(HudAction::CloseBook);
+                    }
+                }
+            });
+        self.shelf_open = open;
+        // Picking a book closes the shelf.
+        if actions
+            .iter()
+            .any(|a| matches!(a, HudAction::OpenRecent(_) | HudAction::OpenFileDialog))
+        {
+            self.shelf_open = false;
+        }
+    }
+
+    fn help(&mut self, ctx: &egui::Context, model: &HudModel<'_>) {
+        egui::Window::new("Controls")
+            .anchor(Align2::LEFT_BOTTOM, Vec2::new(10.0, -70.0))
+            .collapsible(false)
+            .resizable(false)
+            .frame(overlay_frame(model.night))
+            .open(&mut self.help_open)
+            .show(ctx, |ui| {
+                egui::Grid::new("keys")
+                    .num_columns(2)
+                    .spacing([16.0, 4.0])
+                    .show(ui, |ui| {
+                        for (k, v) in [
+                            ("Drag a page", "turn it by hand (flick to throw)"),
+                            ("Click page / wheel", "flip forward / back"),
+                            ("← → PgUp PgDn Space", "flip"),
+                            ("Home / End", "first / last page"),
+                            ("Ctrl + wheel, + / −", "zoom at cursor"),
+                            ("Right / middle drag", "pan"),
+                            ("0 or double-click", "reset view"),
+                            ("B", "bookmark"),
+                            ("L", "warm paper / night light"),
+                            ("H", "hide / show HUD"),
+                            ("Ctrl+O", "open PDF"),
+                            ("F11", "fullscreen"),
+                        ] {
+                            ui.label(RichText::new(k).monospace());
+                            ui.label(v);
+                            ui.end_row();
+                        }
+                    });
+                if !model.diagnostics.is_empty() {
+                    ui.separator();
+                    ui.weak(model.diagnostics);
+                }
+            });
+    }
+}
+
+fn find_note(book: &BookView<'_>, page: u32) -> Option<String> {
+    book.notes
+        .iter()
+        .find(|(p, _)| *p == page)
+        .map(|(_, b)| b.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(hud: &mut Hud, model: &HudModel<'_>) -> Vec<HudAction> {
+        let ctx = egui::Context::default();
+        let mut out = Vec::new();
+        // Two passes: egui lays out on the first pass.
+        for _ in 0..2 {
+            ctx.run_ui(egui::RawInput::default(), |ui| out = hud.ui(ui, model))
+                .drop_without_applying_deltas();
+        }
+        out
+    }
+
+    #[test]
+    fn renders_without_a_book_and_opens_shelf() {
+        let mut hud = Hud::new();
+        hud.shelf_open = false;
+        let model = HudModel {
+            book: None,
+            recent: &[],
+            night: false,
+            status: None,
+            diagnostics: "",
+        };
+        assert!(run(&mut hud, &model).is_empty());
+        assert!(hud.shelf_open);
+    }
+
+    #[test]
+    fn renders_with_a_book_and_all_panels() {
+        let mut hud = Hud::new();
+        hud.sidebar_open = true;
+        hud.help_open = true;
+        let toc = [TocItem {
+            title: "Intro".into(),
+            page: Some(0),
+            depth: 0,
+        }];
+        let notes = [(3, "remember this".to_string())];
+        let book = BookView {
+            title: "T",
+            page_count: 10,
+            left: Some(3),
+            right: Some(4),
+            toc: &toc,
+            bookmarks: &[],
+            notes: &notes,
+            bookmarked: false,
+            loading_pages: 1,
+        };
+        for tab in [
+            SidebarTab::Contents,
+            SidebarTab::Bookmarks,
+            SidebarTab::Notes,
+        ] {
+            hud.tab = tab;
+            let model = HudModel {
+                book: Some(book),
+                recent: &[],
+                night: true,
+                status: Some("hi"),
+                diagnostics: "x",
+            };
+            run(&mut hud, &model);
+        }
+        assert_eq!(hud.note_page, Some(3));
+        assert_eq!(hud.note_text, "remember this");
+    }
+}
