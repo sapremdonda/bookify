@@ -30,14 +30,16 @@ pub struct Asset {
 pub struct Client {
     agent: ureq::Agent,
     repo: String,
-    auth: String,
+    auth: Option<String>,
 }
 
 /// Biggest download we accept (the zip is ~10 MB).
 const MAX_DOWNLOAD: u64 = 256 << 20;
 
 impl Client {
-    pub fn new(repo: &str, token: &str) -> Self {
+    /// `token` is optional: public repositories are readable anonymously (60 API calls
+    /// per hour per IP, plenty for one check per launch).
+    pub fn new(repo: &str, token: Option<&str>) -> Self {
         // `ring` is deprecated upstream only in favour of aws-lc (post-quantum key exchange);
         // aws-lc needs cmake + NASM to build with MSVC, ring builds with the plain toolchain.
         #[allow(deprecated)]
@@ -63,7 +65,7 @@ impl Client {
         Self {
             agent,
             repo: repo.to_owned(),
-            auth: format!("Bearer {}", token.trim()),
+            auth: token.map(|t| format!("Bearer {}", t.trim())),
         }
     }
 
@@ -72,20 +74,28 @@ impl Client {
         url: &str,
         accept: &str,
     ) -> Result<ureq::http::Response<ureq::Body>, UpdateError> {
-        let resp = self
+        let mut req = self
             .agent
             .get(url)
-            .header("Authorization", &self.auth)
             .header("Accept", accept)
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .call()
-            .map_err(|e| UpdateError::Http(e.to_string()))?;
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(auth) = &self.auth {
+            req = req.header("Authorization", auth);
+        }
+        let resp = req.call().map_err(|e| UpdateError::Http(e.to_string()))?;
         match resp.status().as_u16() {
             200..=299 => Ok(resp),
             code @ (401 | 403) => Err(UpdateError::Unauthorized(code)),
             404 => Err(UpdateError::NoRelease),
             code => Err(UpdateError::Http(format!("HTTP {code} from {url}"))),
         }
+    }
+
+    /// Whether the repository itself is visible to this client (distinguishes "private
+    /// and no token" from "public but no releases yet", which both 404 on releases).
+    pub fn repo_visible(&self) -> bool {
+        let url = format!("https://api.github.com/repos/{}", self.repo);
+        self.get(&url, "application/vnd.github+json").is_ok()
     }
 
     pub fn latest_release(&self) -> Result<Release, UpdateError> {

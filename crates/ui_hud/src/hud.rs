@@ -632,7 +632,7 @@ impl Hud {
             if u.ready && ui.button("⬆ Restart to update").clicked() {
                 actions.push(HudAction::RestartToUpdate);
             }
-            if u.has_token && ui.button("Check now").clicked() {
+            if ui.button("Check now").clicked() {
                 actions.push(HudAction::CheckForUpdates);
             }
         });
@@ -640,13 +640,13 @@ impl Hud {
             if u.has_token {
                 "GitHub token (saved)"
             } else {
-                "GitHub token (required)"
+                "GitHub token (optional)"
             },
             |ui| {
                 ui.weak(
-                    "The repository is private, so updates need a fine-grained GitHub token \
-                 limited to this repository with \"Contents: Read-only\". It is stored in \
-                 Windows Credential Manager.",
+                    "Only needed if the repository is private: a fine-grained token limited \
+                 to this repository with \"Contents: Read-only\". Stored in Windows \
+                 Credential Manager.",
                 );
                 ui.horizontal(|ui| {
                     ui.add(

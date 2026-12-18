@@ -64,7 +64,9 @@ impl UpdateState {
     pub fn set(&mut self, status: UpdateStatus) {
         self.status_text = match &status {
             UpdateStatus::Disabled(why) => format!("Auto-update off: {why}"),
-            UpdateStatus::NeedsToken => "Auto-update needs a GitHub token (see below).".into(),
+            UpdateStatus::NeedsToken => {
+                "The repository isn't publicly visible; add a GitHub token below.".into()
+            }
             UpdateStatus::Checking => "Checking GitHub for updates…".into(),
             UpdateStatus::UpToDate(_) => "Up to date.".into(),
             UpdateStatus::Downloading(v) => format!("Downloading {v}…"),

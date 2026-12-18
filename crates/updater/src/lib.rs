@@ -1,4 +1,4 @@
-//! `updater` — keeps Bookify current from the **private** GitHub repository's releases.
+//! `updater` — keeps Bookify current from the GitHub repository's releases.
 //!
 //! Lifecycle (one cycle per launch):
 //!
@@ -8,7 +8,7 @@
 //!   │                          then relaunch (the caller does the relaunch)
 //!   ▼
 //! app runs ──▶ Updater::spawn() (background thread, never blocks the UI)
-//!                 GET /repos/{repo}/releases/latest      (Bearer token: repo is private)
+//!                 GET /repos/{repo}/releases/latest      (anonymous; optional token)
 //!                 newer than this build? download Bookify-windows-x64.zip
 //!                 verify size + SHA-256 (GitHub asset digest) → extract to updates/<tag>/
 //!                 report Ready → HUD offers "Restart to update" (else applied next launch)
@@ -39,7 +39,7 @@ pub enum UpdateError {
     Http(String),
     #[error("GitHub rejected the token (HTTP {0}); check it has read access to the repository")]
     Unauthorized(u16),
-    #[error("no release found (or the token cannot see the repository)")]
+    #[error("no release published yet")]
     NoRelease,
     #[error("release {0} has no {ASSET_NAME} asset")]
     NoAsset(String),
@@ -66,7 +66,7 @@ pub struct UpdateConfig {
 pub enum UpdateStatus {
     /// Developer build or disabled by the user.
     Disabled(String),
-    /// No GitHub token saved: the repository is private, so releases are invisible.
+    /// The repository is not visible anonymously (private) and no token is saved.
     NeedsToken,
     Checking,
     UpToDate(ReleaseVersion),
@@ -98,14 +98,18 @@ fn run(config: &UpdateConfig, report: &dyn Fn(UpdateStatus)) -> UpdateStatus {
             "developer build (no BOOKIFY_BUILD); auto-update is off".into(),
         );
     };
-    let Some(token) = token::load() else {
-        return UpdateStatus::NeedsToken;
-    };
+    let token = token::load();
     report(UpdateStatus::Checking);
+    let client = github::Client::new(&config.repo, token.as_deref());
 
     let result = (|| -> Result<UpdateStatus, UpdateError> {
-        let client = github::Client::new(&config.repo, &token);
-        let release = client.latest_release()?;
+        let release = match client.latest_release() {
+            Err(UpdateError::NoRelease) if token.is_none() && !client.repo_visible() => {
+                return Ok(UpdateStatus::NeedsToken);
+            }
+            Err(UpdateError::NoRelease) => return Ok(UpdateStatus::UpToDate(current)),
+            other => other?,
+        };
         let Some(latest) = ReleaseVersion::parse_tag(&release.tag) else {
             log::warn!("ignoring release with unexpected tag {:?}", release.tag);
             return Ok(UpdateStatus::UpToDate(current));

@@ -1,4 +1,5 @@
-//! The GitHub token used to read releases of the private repository.
+//! Optional GitHub token: only needed if the repository is private (it also raises
+//! GitHub's anonymous rate limit).
 //!
 //! Lookup order: `BOOKIFY_GITHUB_TOKEN` env var, then the OS credential store
 //! (Windows Credential Manager, entry "bookify / github-token"). Non-Windows builds

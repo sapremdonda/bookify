@@ -47,17 +47,13 @@ Every push to `main` triggers `.github/workflows/release.yml`. It runs the tests
 
 On every launch Bookify checks the repository's latest GitHub release. If it is newer than the running build, the update downloads in the background and is checked against GitHub's SHA-256 digest. The top bar then shows **⬆ Restart to update**. If you don't restart, the update installs on the next launch, before PDFium is loaded: `bookify.exe` and `pdfium.dll` are replaced next to the running exe and the app restarts itself.
 
-**One-time setup on each PC (the repository is private):**
-
-1. On GitHub, go to **Settings → Developer settings → Fine-grained personal access tokens → Generate new token**.
-2. Under *Repository access*, choose **Only select repositories → sapremdonda/bookify**. Under *Permissions → Repository permissions*, set **Contents: Read-only**. Nothing else is needed.
-3. In Bookify, open **❓ → Updates → GitHub token**, paste the token and click **Save**. It is stored in Windows Credential Manager (entry `bookify / github-token`), not in a file.
+No setup is needed while the repository is public: release checks and downloads are anonymous. If it is ever made private again, give each PC a fine-grained token limited to this repository with **Contents: Read-only**, entered under **❓ → Updates → GitHub token** (stored in Windows Credential Manager).
 
 Details:
 
 * Versions are the release tags `v<version>-build.<N>`. CI bakes `BOOKIFY_BUILD=<N>` into the exe.
 * Local `cargo build`s have no build number and never update themselves.
-* `--no-update` or `BOOKIFY_NO_UPDATE=1` turns updates off. `BOOKIFY_GITHUB_TOKEN` overrides the stored token.
+* `--no-update` or `BOOKIFY_NO_UPDATE=1` turns updates off. `BOOKIFY_GITHUB_TOKEN` supplies a token without storing it.
 * Updates are staged in `%APPDATA%\bookify\Bookify\data\updates`.
 * The install folder must be writable, so use the portable zip somewhere like `%LOCALAPPDATA%\Programs\Bookify` rather than `Program Files`.
 
@@ -105,7 +101,7 @@ bookify/
     │     spread.rs          page ↔ spread mapping (page 0 on the right, covers)
     │     library.rs         SQLite: books/shelf, progress, bookmarks, notes, migrations
     ├── ui_hud/       egui overlay (no app deps): nav bar, page jump, TOC, bookmarks, notes, shelf
-    ├── updater/      self-update from private GitHub releases: check, download, verify, stage, apply
+    ├── updater/      self-update from GitHub releases: check, download, verify, stage, apply
     └── app/          binary `bookify`: winit loop, wgpu surface, egui glue, input, wiring
 ```
 
