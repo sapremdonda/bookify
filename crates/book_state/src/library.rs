@@ -88,7 +88,14 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX books_last_opened ON books(last_opened DESC);
     "#,
-    // v2+: append here, e.g. "ALTER TABLE books ADD COLUMN content_hash TEXT;"
+    // v2: app settings (room lighting, weather, ...)
+    r#"
+    CREATE TABLE settings (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    "#,
+    // v3+: append here, e.g. "ALTER TABLE books ADD COLUMN content_hash TEXT;"
     // TODO: identify books by a content hash (first/last 64 KiB + size) as well as the
     // path, so moving or renaming a PDF keeps its progress/bookmarks/notes.
 ];
@@ -277,6 +284,26 @@ impl Library {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    // ---------------------------------------------------------------- settings
+
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
     // ---------------------------------------------------------------- notes
 
     /// Create or replace the note on `page`. An empty/whitespace body deletes it.
@@ -426,6 +453,18 @@ mod tests {
         assert!(lib.book(id).unwrap().is_none());
         assert!(lib.bookmarks(id).unwrap().is_empty());
         assert!(lib.notes(id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn settings_roundtrip() {
+        let lib = Library::open_in_memory().unwrap();
+        assert_eq!(lib.setting("room.weather").unwrap(), None);
+        lib.set_setting("room.weather", "rain").unwrap();
+        lib.set_setting("room.weather", "snow").unwrap();
+        assert_eq!(
+            lib.setting("room.weather").unwrap().as_deref(),
+            Some("snow")
+        );
     }
 
     #[test]

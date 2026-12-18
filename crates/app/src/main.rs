@@ -12,6 +12,7 @@ mod app;
 mod gpu;
 mod paths;
 mod reader;
+mod room_settings;
 mod updates;
 
 use std::path::PathBuf;

@@ -4,20 +4,23 @@
 //!   length-preserving page-curl deformation of the turning sheet.
 //! * [`page_turn`]: the drag / flick / click / keyboard turn state machine.
 //! * [`camera`]: smoothed pan + cursor-anchored zoom, picking on the book plane.
-//! * [`lighting`]: "warm paper" and "night" presets with animated transitions.
+//! * [`environment`]: time of day, weather, desk lamp and ceiling light (animated).
+//! * [`room`]: the study bedroom around the desk (furniture, window, lights).
 //! * [`texture_cache`]: LRU of page textures (with mipmaps) resident on the GPU.
 //! * [`renderer`]: pipeline, buffers and the per-frame draw.
 
 pub mod camera;
+pub mod environment;
 pub mod geometry;
-pub mod lighting;
 pub mod page_turn;
 pub mod renderer;
+pub mod room;
 pub mod texture_cache;
 
-pub use camera::Camera;
+pub use camera::{Camera, CameraMode};
+pub use environment::{EnvParams, EnvSettings, Environment, Weather};
 pub use geometry::{BookGeometry, CurlParams, Side, TurnDir};
-pub use lighting::{LightingMode, LightingParams, LightingState};
 pub use page_turn::{ActiveTurn, PageTurner, TurnSettled};
 pub use renderer::{BookRenderer, BookScene, PageSlot, TurningSheet};
+pub use room::RoomLayout;
 pub use texture_cache::TextureCache;

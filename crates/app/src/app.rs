@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 use book_state::Library;
 use glam::Vec2;
 use pdf_loader::{EngineConfig, PdfEngine, PdfEvent, RasterizerFactory};
-use render_3d::{BookRenderer, BookScene, Camera, LightingMode, LightingState, TurnDir};
+use render_3d::{
+    BookGeometry, BookRenderer, BookScene, Camera, CameraMode, EnvSettings, Environment, PageSlot,
+    RoomLayout, TurnDir,
+};
 use ui_hud::{BookView, Hud, HudAction, HudModel, RecentEntry, UpdateView};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -56,6 +59,7 @@ struct Pointer {
     /// Left button: where it went down and whether it became a page drag.
     press: Option<Press>,
     pan_last: Option<Vec2>,
+    rotate_last: Option<Vec2>,
     scroll_accum: f32,
 }
 
@@ -75,7 +79,9 @@ pub struct App {
     reader: Option<Reader>,
     pending_open: Option<PathBuf>,
     camera: Camera,
-    lighting: LightingState,
+    env: Environment,
+    room: RoomLayout,
+    weather_names: Vec<&'static str>,
     hud: Hud,
     recent: Vec<RecentEntry>,
     status: Option<(String, Instant)>,
@@ -114,14 +120,24 @@ impl App {
         });
         log::info!("library: {}", db_path.display());
 
+        let room = RoomLayout::new(&BookGeometry::new(0.75, 60, 0.5));
+        let env = Environment::new(
+            crate::room_settings::load(&library),
+            crate::room_settings::local_hour(),
+        );
+        let mut camera = Camera::new(Vec2::new(1280.0, 800.0));
+        camera.set_bounds(room.inner_min(), room.inner_max());
+        camera.set_head(room.head);
         let mut app = Self {
             engine,
             library,
             gfx: None,
             reader: None,
             pending_open: None,
-            camera: Camera::new(Vec2::new(1280.0, 800.0)),
-            lighting: LightingState::new(LightingMode::WarmPaper),
+            camera,
+            env,
+            room,
+            weather_names: crate::room_settings::weather_names(),
             hud: Hud::new(),
             recent: Vec::new(),
             status: None,
@@ -257,8 +273,20 @@ impl App {
     }
 
     fn frame_camera(&mut self) {
-        if let Some(r) = &self.reader {
-            self.camera.frame_book(r.geometry().cover_half_extents());
+        let geom = self
+            .reader
+            .as_ref()
+            .map_or(BookGeometry::new(0.75, 60, 0.5), |r| r.geometry());
+        self.camera.frame_book(geom.cover_half_extents());
+    }
+
+    /// Change the room settings, save them, and redraw.
+    fn update_room(&mut self, f: impl FnOnce(&mut EnvSettings)) {
+        let mut s = self.env.settings;
+        f(&mut s);
+        if s != self.env.settings {
+            self.env.settings = s;
+            crate::room_settings::save(&self.library, &s);
         }
     }
 
@@ -302,7 +330,12 @@ impl App {
                     let _ = r.reload_annotations(&self.library);
                 }
             }
-            HudAction::ToggleLighting => self.lighting.set_mode(self.lighting.mode().toggled()),
+            HudAction::ToggleLamp => self.update_room(|s| s.lamp_on = !s.lamp_on),
+            HudAction::SetRoom(c) => {
+                let new = crate::room_settings::from_controls(&c);
+                self.update_room(|s| *s = new);
+            }
+            HudAction::ToggleLookAround => self.camera.toggle_look_around(),
             HudAction::DismissStatus => self.status = None,
             HudAction::RestartToUpdate => {
                 self.save_progress();
@@ -383,7 +416,10 @@ impl App {
             Key::Character(c) => match c.as_str() {
                 "o" | "O" if ctrl => self.pick_file(),
                 "b" | "B" => self.toggle_bookmark(),
-                "l" | "L" => self.apply(HudAction::ToggleLighting),
+                "l" | "L" => self.apply(HudAction::ToggleLamp),
+                "c" | "C" if !ctrl => self.update_room(|s| s.ceiling_on = !s.ceiling_on),
+                "w" | "W" => self.update_room(|s| s.weather = s.weather.next()),
+                "v" | "V" => self.camera.toggle_look_around(),
                 "h" | "H" => self.hud.visible = !self.hud.visible,
                 "0" => self.camera.reset(),
                 "+" | "=" => self.apply(HudAction::Zoom(0.8)),
@@ -438,12 +474,14 @@ impl App {
                     r.turner.flip(dir);
                 }
             }
-            (MouseButton::Right | MouseButton::Middle, ElementState::Pressed) => {
+            (MouseButton::Middle, ElementState::Pressed) => {
                 self.pointer.pan_last = Some(self.pointer.pos)
             }
-            (MouseButton::Right | MouseButton::Middle, ElementState::Released) => {
-                self.pointer.pan_last = None
+            (MouseButton::Middle, ElementState::Released) => self.pointer.pan_last = None,
+            (MouseButton::Right, ElementState::Pressed) => {
+                self.pointer.rotate_last = Some(self.pointer.pos)
             }
+            (MouseButton::Right, ElementState::Released) => self.pointer.rotate_last = None,
             _ => {}
         }
     }
@@ -453,6 +491,10 @@ impl App {
         if let Some(last) = self.pointer.pan_last {
             self.camera.pan_pixels(pos - last);
             self.pointer.pan_last = Some(pos);
+        }
+        if let Some(last) = self.pointer.rotate_last {
+            self.camera.rotate_pixels(pos - last);
+            self.pointer.rotate_last = Some(pos);
         }
         let world = self.pick(pos).map(|(p, _, _)| p);
         let (Some(press), Some(r)) = (&mut self.pointer.press, &mut self.reader) else {
@@ -520,7 +562,8 @@ impl App {
             }
         }
         self.camera.update(dt);
-        let lighting_busy = self.lighting.update(dt);
+        self.env.set_clock_hour(crate::room_settings::local_hour());
+        let lighting_busy = self.env.update(dt);
         if let Some((_, at)) = &self.status {
             if at.elapsed() > Duration::from_secs(8) && self.pending_open.is_none() {
                 self.status = None;
@@ -570,7 +613,7 @@ impl App {
         let model = HudModel {
             book: book_view,
             recent: &self.recent,
-            night: self.lighting.mode() == LightingMode::Night,
+            night: self.env.params().room_brightness() < 0.12,
             status: self.status.as_ref().map(|(s, _)| s.as_str()),
             diagnostics: &diagnostics,
             update: UpdateView {
@@ -580,6 +623,10 @@ impl App {
                 has_token: self.updates.has_token,
                 enabled: self.updates.enabled(),
             },
+            room: crate::room_settings::to_controls(&self.env.settings),
+            weathers: &self.weather_names,
+            sky_hour: self.env.hour(),
+            look_around: self.camera.mode() == CameraMode::LookAround,
         };
         let hud = &mut self.hud;
         let mut actions = Vec::new();
@@ -609,27 +656,31 @@ impl App {
                         label: Some("frame"),
                     });
 
-            if let Some(r) = &self.reader {
-                let (left, right, turning) = r.slots();
-                let scene = BookScene {
-                    camera: &self.camera,
-                    lighting: self.lighting.params(),
-                    geometry: r.geometry(),
-                    left,
-                    right,
-                    turning,
-                };
-                g.book.render(
-                    &g.gpu.device,
-                    &g.gpu.queue,
-                    &mut encoder,
-                    &scene_view,
-                    (w, h),
-                    &scene,
-                );
-            } else {
-                clear(&mut encoder, &scene_view, self.lighting.params().background);
-            }
+            // With no book open, a blank notebook lies open on the desk.
+            let (geometry, (left, right, turning)) = match &self.reader {
+                Some(r) => (r.geometry(), r.slots()),
+                None => (
+                    BookGeometry::new(0.75, 60, 0.5),
+                    (PageSlot::Blank, PageSlot::Blank, None),
+                ),
+            };
+            let scene = BookScene {
+                camera: &self.camera,
+                env: self.env.params(),
+                room: &self.room,
+                geometry,
+                left,
+                right,
+                turning,
+            };
+            g.book.render(
+                &g.gpu.device,
+                &g.gpu.queue,
+                &mut encoder,
+                &scene_view,
+                (w, h),
+                &scene,
+            );
 
             let ppp = full_output.pixels_per_point;
             let jobs = g.egui_ctx.tessellate(full_output.shapes, ppp);
@@ -691,30 +742,6 @@ impl App {
             }
         }
     }
-}
-
-fn clear(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, c: glam::Vec3) {
-    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("clear"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view,
-            depth_slice: None,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(wgpu::Color {
-                    r: c.x as f64,
-                    g: c.y as f64,
-                    b: c.z as f64,
-                    a: 1.0,
-                }),
-                store: wgpu::StoreOp::Store,
-            },
-        })],
-        depth_stencil_attachment: None,
-        timestamp_writes: None,
-        occlusion_query_set: None,
-        multiview_mask: None,
-    });
 }
 
 /// 64×64 RGBA app icon (generated by assets/make_art.py) for the title bar / taskbar.
@@ -867,7 +894,10 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.on_cursor_moved(Vec2::new(position.x as f32, position.y as f32));
-                if self.pointer.press.is_some() || self.pointer.pan_last.is_some() {
+                if self.pointer.press.is_some()
+                    || self.pointer.pan_last.is_some()
+                    || self.pointer.rotate_last.is_some()
+                {
                     window.request_redraw();
                 }
             }

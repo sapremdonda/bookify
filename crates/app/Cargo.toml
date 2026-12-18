@@ -26,6 +26,7 @@ rfd.workspace = true
 directories.workspace = true
 pollster.workspace = true
 anyhow.workspace = true
+chrono.workspace = true
 log.workspace = true
 env_logger.workspace = true
 

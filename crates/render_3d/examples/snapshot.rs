@@ -6,14 +6,13 @@
 //! cargo run -p render_3d --example snapshot -- <out_dir>
 //! ```
 
-use std::f32::consts::PI;
 use std::path::PathBuf;
 
 use glam::Vec2;
 use pdf_loader::{build_mip_chain, DemoRasterizer, PageImage, PageKey, Rasterizer, ResolutionTier};
 use render_3d::{
-    BookGeometry, BookRenderer, BookScene, Camera, CurlParams, LightingMode, LightingParams,
-    PageSlot, TurnDir, TurningSheet,
+    BookGeometry, BookRenderer, BookScene, Camera, CameraMode, CurlParams, EnvSettings,
+    Environment, PageSlot, RoomLayout, TurnDir, TurningSheet, Weather,
 };
 
 const W: u32 = 1280;
@@ -58,7 +57,10 @@ fn main() {
     }
 
     let geom = BookGeometry::new(DemoRasterizer::ASPECT, 40, 0.3);
+    let room = RoomLayout::new(&geom);
     let mut camera = Camera::new(Vec2::new(W as f32, H as f32));
+    camera.set_bounds(room.inner_min(), room.inner_max());
+    camera.set_head(room.head);
     camera.frame_book(geom.cover_half_extents());
     camera.snap();
 
@@ -84,75 +86,158 @@ fn main() {
         mapped_at_creation: false,
     });
 
-    let shots: Vec<(&str, LightingMode, Option<CurlParams>)> = vec![
-        ("01_open", LightingMode::WarmPaper, None),
+    let turning = |theta| {
+        Some(CurlParams {
+            theta,
+            dir: TurnDir::Forward,
+            lift: 0.4,
+            grab_v: 0.2,
+        })
+    };
+    #[derive(Clone, Copy)]
+    enum Pose {
+        Read,
+        Orbit(f32, f32, f32),
+        Look(f32, f32),
+    }
+    type Shot = (
+        &'static str,
+        f32,
+        Weather,
+        bool,
+        bool,
+        Pose,
+        Option<CurlParams>,
+    );
+    // (name, hour, weather, lamp, ceiling, camera pose, turning page)
+    let shots: Vec<Shot> = vec![
         (
-            "02_lift_corner",
-            LightingMode::WarmPaper,
-            Some(CurlParams {
-                theta: 0.25,
-                dir: TurnDir::Forward,
-                lift: 1.0,
-                grab_v: 0.0,
-            }),
+            "01_read_afternoon",
+            15.0,
+            Weather::Clear,
+            true,
+            false,
+            Pose::Read,
+            None,
         ),
         (
-            "03_drag_mid",
-            LightingMode::WarmPaper,
-            Some(CurlParams {
-                theta: 0.9,
-                dir: TurnDir::Forward,
-                lift: 1.0,
-                grab_v: 0.1,
-            }),
+            "02_turn_night_lamp",
+            23.0,
+            Weather::Clear,
+            true,
+            false,
+            Pose::Read,
+            turning(1.0),
         ),
         (
-            "04_upright",
-            LightingMode::WarmPaper,
-            Some(CurlParams {
-                theta: PI * 0.5,
-                dir: TurnDir::Forward,
-                lift: 0.0,
-                grab_v: 0.3,
-            }),
+            "03_orbit_desk_window",
+            10.0,
+            Weather::Clear,
+            false,
+            false,
+            Pose::Orbit(0.0, 1.25, 7.0),
+            None,
         ),
         (
-            "05_landing",
-            LightingMode::WarmPaper,
-            Some(CurlParams {
-                theta: 2.5,
-                dir: TurnDir::Forward,
-                lift: 0.0,
-                grab_v: 0.3,
-            }),
+            "04_look_window_sunset",
+            17.4,
+            Weather::Clear,
+            true,
+            false,
+            Pose::Look(0.0, 0.05),
+            None,
         ),
         (
-            "06_backward",
-            LightingMode::WarmPaper,
-            Some(CurlParams {
-                theta: 2.2,
-                dir: TurnDir::Backward,
-                lift: 1.0,
-                grab_v: 0.9,
-            }),
+            "05_look_window_rain",
+            14.0,
+            Weather::Rain,
+            true,
+            false,
+            Pose::Look(0.0, 0.1),
+            None,
         ),
         (
-            "07_night",
-            LightingMode::Night,
-            Some(CurlParams {
-                theta: 1.1,
-                dir: TurnDir::Forward,
-                lift: 0.5,
-                grab_v: 0.2,
-            }),
+            "06_look_window_snow_night",
+            21.5,
+            Weather::Snow,
+            true,
+            false,
+            Pose::Look(0.15, 0.1),
+            None,
+        ),
+        (
+            "07_look_room_ceiling_light",
+            20.0,
+            Weather::Cloudy,
+            true,
+            true,
+            Pose::Look(2.6, -0.25),
+            None,
+        ),
+        (
+            "08_look_shelf_morning",
+            8.0,
+            Weather::Clear,
+            false,
+            false,
+            Pose::Look(-2.0, -0.15),
+            None,
+        ),
+        (
+            "09_storm_flash",
+            21.0,
+            Weather::Storm,
+            true,
+            false,
+            Pose::Look(0.0, 0.1),
+            None,
+        ),
+        (
+            "10_orbit_side_noon",
+            12.5,
+            Weather::Cloudy,
+            true,
+            false,
+            Pose::Orbit(-1.1, 1.0, 6.0),
+            None,
         ),
     ];
 
-    for (name, mode, curl) in shots {
-        let lighting = LightingParams::preset(mode);
+    for (name, hour, weather, lamp_on, ceiling_on, pose, curl) in shots {
+        let settings = EnvSettings {
+            follow_clock: false,
+            hour,
+            weather,
+            lamp_on,
+            ceiling_on,
+            ..Default::default()
+        };
+        let mut env = Environment::new(settings, hour);
+        for _ in 0..30 {
+            env.update(1.0 / 30.0);
+        }
+        let mut params = *env.params();
+        params.time = 12.3;
+        if weather == Weather::Storm {
+            params.flash = 0.8;
+        }
+        camera.reset();
+        match pose {
+            Pose::Read => {}
+            Pose::Orbit(yaw, pitch, dist) => {
+                camera.rotate_pixels(Vec2::new(-yaw / 0.005, (pitch - 0.30) / 0.004));
+                camera.zoom_at(dist / 2.0, Vec2::new(W as f32 / 2.0, H as f32 / 2.0));
+            }
+            Pose::Look(yaw, pitch) => {
+                camera.set_mode(CameraMode::LookAround);
+                camera.set_look(yaw, pitch);
+            }
+        }
+        camera.snap();
         let scene = BookScene {
             camera: &camera,
-            lighting: &lighting,
+            env: &params,
+            room: &room,
             geometry: geom,
             left: PageSlot::Page(1),
             right: if curl.is_some() {

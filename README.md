@@ -1,12 +1,16 @@
 # Bookify
 
-Bookify is a local-first desktop reader for Windows that opens PDFs as a 3D book. Pages bend and turn as you drag them, click them, scroll or press the arrow keys. It is written in Rust (wgpu, winit, egui, PDFium and SQLite) and runs fully offline. Reading progress, bookmarks and per-page notes are stored in a SQLite file on your machine.
+Bookify is a local-first desktop reader for Windows that opens PDFs as a 3D book, lying open on a desk in a small study bedroom. Pages bend and turn as you drag them, click them, scroll or press the arrow keys. You can lean back and look around the room, watch the sky and weather through the window, and switch the desk lamp and ceiling light. It is written in Rust (wgpu, winit, egui, PDFium and SQLite) and runs fully offline. Reading progress, bookmarks, per-page notes and room settings are stored in a SQLite file on your machine.
 
 ![Reading view with the contents sidebar](docs/img/reader.jpg)
 
-| Dragging a page corner | Night reading light |
+| The study | Looking up from the book on a rainy afternoon |
 |---|---|
-| ![page turn](docs/img/page-turn.jpg) | ![night](docs/img/night.jpg) |
+| ![room](docs/img/room.jpg) | ![look around](docs/img/look-around-rain.jpg) |
+
+| Dragging a page corner | Sunset, snowy night, ceiling light on, morning |
+|---|---|
+| ![page turn](docs/img/page-turn.jpg) | ![room moods](docs/img/room-moods.jpg) |
 
 Curl stages from the offscreen renderer (`cargo run -p render_3d --example snapshot`): corner lift, mid-drag, upright, landing.
 
@@ -97,8 +101,9 @@ bookify/
     ├── render_3d/    wgpu renderer
     │     geometry.rs        page stacks + gutter dip, cover, desk, page-curl deformation
     │     page_turn.rs       drag / flick / click / key turn state machine (+ flip queue)
-    │     camera.rs          smoothed pan, cursor-anchored zoom, picking on the book plane
-    │     lighting.rs        warm paper / night presets with animated transition
+    │     camera.rs          reading orbit (pan, cursor-anchored zoom) + seated look-around
+    │     environment.rs     time of day (or your clock), weather, lamp & ceiling light
+    │     room.rs            the study: walls, window, desk, lamp, chair, bed, shelf, props
     │     texture_cache.rs   GPU page textures (with mipmaps), VRAM-budget LRU
     │     renderer.rs        pipeline, MSAA, per-frame buffers & draws
     │     shaders/book.wgsl  paper, cloth, page-edge, desk materials; crease AO; turn shadow
@@ -191,16 +196,28 @@ env_logger        = "0.11.13"
 | Click a page, or mouse wheel | Flip forward or back |
 | `→` `PgDn` `Space` / `←` `PgUp` `Backspace` | Flip. Repeated presses queue up and speed the animation. |
 | `Home` / `End` | First / last page |
-| `Ctrl` + wheel, `+` / `-` | Zoom at the cursor (re-renders the PDF at a higher resolution) |
-| Right or middle drag | Pan |
-| `0` | Reset the view |
+| `Ctrl` + wheel, `+` / `-` | Zoom at the cursor (re-renders the PDF at a higher resolution); in look-around mode, narrows or widens your view |
+| Right drag | Orbit around the desk, or turn your head in look-around mode |
+| Middle drag | Pan |
+| `V` | Look around the room (sit back in the chair) / back to the book |
+| `0` | Back to the book, default view |
 | `B` | Bookmark the current spread |
-| `L` | Switch between warm paper and night light |
+| `L` / `C` | Desk lamp / ceiling light on or off |
+| `W` | Next weather (clear, cloudy, rain, storm, snow, fog) |
 | `H` | Hide or show the HUD |
 | `Ctrl+O` | Open a PDF |
 | `F11`, `Esc` | Fullscreen; close panels |
 
-The HUD has a top bar (open, shelf, contents and notes, bookmark, light, zoom, help) and a bottom navigator (first/previous/next/last, page slider, *go to page* box). The **Reading tools** window has three tabs: the PDF outline (TOC), your bookmarks, and a note editor for each visible page plus a list of all notes. The **Shelf** lists recently opened books with their progress.
+The HUD has a top bar (open, shelf, contents and notes, bookmark, room, lamp, look around, zoom, help) and a bottom navigator (first/previous/next/last, page slider, *go to page* box). The **Reading tools** window has three tabs: the PDF outline (TOC), your bookmarks, and a note editor for each visible page plus a list of all notes. The **Shelf** lists recently opened books with their progress. The **🏠 Room** panel sets the time of day (follow your computer's clock, or pick an hour), the weather, the desk lamp and ceiling light brightness, and "night paper" (warmer, softer pages for reading in the dark).
+
+### The room
+
+The book sits on a desk in front of a window. Behind you are a bed, a bookshelf and the door. Everything is procedural: no textures or model files ship with the app.
+
+* **Sky:** a gradient, the sun or moon on a daily arc, stars, drifting clouds, distant hills with a few lit windows at night, and rain streaks, snowflakes, fog and lightning. Raindrops also run down the glass.
+* **Sunlight** only enters where the window opening allows. The frame and its bars cast a moving patch of light across the desk, floor and walls through the day.
+* **Lighting:** the desk lamp is a spotlight aimed at the book; the ceiling light lights the whole room.
+* **Exposure** adapts to the light on the page, so it stays readable in bright sun and by lamplight at night.
 
 ---
 
@@ -211,6 +228,7 @@ The HUD has a top bar (open, shelf, contents and notes, bookmark, light, zoom, h
 | `books` | `path` (unique, canonical), `title`, `page_count`, `file_size`, `current_page`, `last_opened` |
 | `bookmarks` | `book_id → books`, `page`, `label` (nearest TOC heading), unique per page |
 | `notes` | `book_id → books`, `page`, `body`, `created_at`, `updated_at`, unique per page |
+| `settings` | `key`, `value`: room settings (`room.weather`, `room.lamp_on`, `room.hour`, …) |
 
 The schema is versioned with `PRAGMA user_version` (append to `MIGRATIONS` in `library.rs`). WAL mode is on, and foreign keys cascade when a book is removed from the shelf.
 
@@ -219,13 +237,13 @@ The schema is versioned with `PRAGMA user_version` (append to `MIGRATIONS` in `l
 ## Development
 
 ```bash
-cargo test --workspace                 # 39 unit tests: spreads, SQLite, cache, mips, engine, curl, turn FSM, camera, HUD, updater
+cargo test --workspace                 # 50 unit tests: spreads, SQLite, cache, mips, engine, curl, turn FSM, camera, room, environment, HUD, updater
 cargo clippy --workspace --all-targets
 
 # PDF pipeline without a GPU: prints metadata + outline, writes page.ppm
 cargo run -p pdf_loader --example rasterize -- book.pdf 10 page.ppm
 
-# Renderer without a window: renders 7 poses (curl stages, night) to PPM
+# Renderer without a window: renders 10 views of the room and book (times, weather, lights) to PPM
 cargo run -p render_3d --example snapshot -- out_dir
 ```
 

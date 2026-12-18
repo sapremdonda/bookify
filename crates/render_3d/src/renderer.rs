@@ -3,16 +3,17 @@
 use std::f32::consts::PI;
 
 use bytemuck::{Pod, Zeroable};
-use glam::Vec4;
+use glam::{Vec3, Vec4};
 use pdf_loader::PageImage;
 use wgpu::util::DeviceExt;
 
 use crate::camera::Camera;
+use crate::environment::{v4, EnvParams};
 use crate::geometry::{
-    build_block_walls, build_cover, build_desk, build_page_surface, build_turning_page,
-    BookGeometry, CurlParams, Footprint, Mesh, Side, Vertex,
+    build_block_walls, build_cover, build_page_surface, build_turning_page, BookGeometry,
+    CurlParams, Footprint, Mesh, Side, Vertex,
 };
-use crate::lighting::LightingParams;
+use crate::room::{RoomLayout, RoomMaterial};
 use crate::texture_cache::{TextureCache, PAGE_FORMAT};
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -44,7 +45,8 @@ pub struct TurningSheet {
 /// Everything the renderer needs for one frame.
 pub struct BookScene<'a> {
     pub camera: &'a Camera,
-    pub lighting: &'a LightingParams,
+    pub env: &'a EnvParams,
+    pub room: &'a RoomLayout,
     pub geometry: BookGeometry,
     pub left: PageSlot,
     pub right: PageSlot,
@@ -56,12 +58,21 @@ pub struct BookScene<'a> {
 struct Globals {
     view_proj: [[f32; 4]; 4],
     camera_pos: [f32; 4],
-    light_dir: [f32; 4],
-    light_color: [f32; 4],
+    sun_dir: [f32; 4],
+    sun_color: [f32; 4],
+    sky_zenith: [f32; 4],
+    sky_horizon: [f32; 4],
+    weather: [f32; 4],
     ambient: [f32; 4],
-    paper_tint: [f32; 4],
-    lamp: [f32; 4],
+    window_light: [f32; 4],
+    window_rect: [f32; 4],
+    window_misc: [f32; 4],
+    lamp_pos: [f32; 4],
     lamp_color: [f32; 4],
+    lamp_dir: [f32; 4],
+    ceil_pos: [f32; 4],
+    ceil_color: [f32; 4],
+    paper_tint: [f32; 4],
     shadow_rows: [f32; 4],
     shadow_params: [f32; 4],
     book_extent: [f32; 4],
@@ -77,7 +88,6 @@ struct ObjectUniform {
 const MAT_PAPER: f32 = 0.0;
 const MAT_COVER: f32 = 1.0;
 const MAT_EDGES: f32 = 2.0;
-const MAT_DESK: f32 = 3.0;
 
 /// A vertex/index buffer pair that grows on demand and is rewritten when geometry changes.
 struct DynamicMesh {
@@ -202,20 +212,21 @@ pub struct BookRenderer {
     blank_bg: wgpu::BindGroup,
     endpaper_bg: wgpu::BindGroup,
 
-    obj_desk: DrawObject,
     obj_cover: DrawObject,
     obj_edges: DrawObject,
     obj_left: DrawObject,
     obj_right: DrawObject,
     obj_turning: DrawObject,
 
-    mesh_desk: DynamicMesh,
     mesh_cover: DynamicMesh,
     mesh_walls: DynamicMesh,
     mesh_left: DynamicMesh,
     mesh_right: DynamicMesh,
     mesh_turning: DynamicMesh,
     turning_visible: bool,
+    /// Room surfaces, one draw per material (built once).
+    room: Vec<(RoomMaterial, DrawObject, DynamicMesh)>,
+    room_layout: Option<RoomLayout>,
 
     static_geometry: Option<BookGeometry>,
     scratch: Mesh,
@@ -336,7 +347,7 @@ impl BookRenderer {
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: size_of::<Vertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4],
                 })],
             },
             primitive: wgpu::PrimitiveState {
@@ -423,19 +434,28 @@ impl BookRenderer {
             textures: TextureCache::new(texture_layout, texture_budget_bytes),
             blank_bg,
             endpaper_bg,
-            obj_desk: obj("desk"),
             obj_cover: obj("cover"),
             obj_edges: obj("edges"),
             obj_left: obj("left page"),
             obj_right: obj("right page"),
             obj_turning: obj("turning page"),
-            mesh_desk: mesh("desk"),
             mesh_cover: mesh("cover"),
             mesh_walls: mesh("walls"),
             mesh_left: mesh("left page"),
             mesh_right: mesh("right page"),
             mesh_turning: mesh("turning page"),
             turning_visible: false,
+            room: RoomMaterial::ALL
+                .iter()
+                .map(|m| {
+                    (
+                        *m,
+                        DrawObject::new(device, &object_layout, "room"),
+                        DynamicMesh::new(device, "room"),
+                    )
+                })
+                .collect(),
+            room_layout: None,
             static_geometry: None,
             scratch: Mesh::default(),
             surface_format,
@@ -492,13 +512,25 @@ impl BookRenderer {
         });
     }
 
-    fn rebuild_static(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, geom: &BookGeometry) {
+    fn rebuild_static(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        geom: &BookGeometry,
+        room: &RoomLayout,
+    ) {
+        if self.room_layout.as_ref() != Some(room) {
+            let parts = room.build();
+            for (mat, _, mesh) in &mut self.room {
+                let built = parts.iter().find(|(m, _)| m == mat).map(|(_, mesh)| mesh);
+                mesh.upload(device, queue, built.unwrap_or(&Mesh::default()));
+            }
+            self.room_layout = Some(*room);
+        }
         if self.static_geometry.as_ref() == Some(geom) {
             return;
         }
         let m = &mut self.scratch;
-        build_desk(geom, m);
-        self.mesh_desk.upload(device, queue, m);
         build_cover(geom, m);
         self.mesh_cover.upload(device, queue, m);
         build_block_walls(geom, m);
@@ -516,7 +548,8 @@ impl BookRenderer {
         scene: &BookScene<'_>,
         footprint: Option<(Footprint, f32)>,
     ) {
-        let l = scene.lighting;
+        let e = scene.env;
+        let r = scene.room;
         let g = &scene.geometry;
         let eye = scene.camera.eye();
         let (shadow_rows, shadow_params) = match footprint {
@@ -525,29 +558,40 @@ impl BookRenderer {
                 let strength =
                     0.5 * smoothstep(0.0, 0.25, theta) * smoothstep(0.0, 0.25, PI - theta);
                 let softness = 0.03 + 0.25 * fp.max_height;
-                // Offset the footprint away from the light a little.
-                let shift = -l.light_dir.x / l.light_dir.z.max(0.2) * fp.max_height * 0.35;
-                let r = fp.rows;
+                // Shift the footprint away from the dominant light (the desk lamp, top-left).
+                let away = (Vec3::ZERO - r.lamp_pos).truncate().normalize_or_zero();
+                let shift = away.x * fp.max_height * 0.25;
+                let rr = fp.rows;
                 (
-                    [r[0] + shift, r[1] + shift, r[2] + shift, r[3] + shift],
+                    [rr[0] + shift, rr[1] + shift, rr[2] + shift, rr[3] + shift],
                     [strength, softness, g.page_h, g.page_w],
                 )
             }
             None => ([0.0; 4], [0.0, 0.1, g.page_h, g.page_w]),
         };
         let ext = g.cover_half_extents();
+        let w = &r.window;
         let globals = Globals {
             view_proj: scene.camera.view_proj().to_cols_array_2d(),
-            camera_pos: eye.extend(1.0).into(),
-            light_dir: l.light_dir.extend(l.light_intensity).into(),
-            light_color: l.light_color.extend(l.specular).into(),
-            ambient: l.ambient.extend(l.gutter_ao).into(),
-            paper_tint: l.paper_tint.extend(l.contrast).into(),
-            lamp: l.lamp.into(),
-            lamp_color: l.lamp_color.extend(l.lamp_range).into(),
+            camera_pos: v4(eye, e.time),
+            sun_dir: v4(e.sun_dir, e.night),
+            sun_color: v4(e.sun_color, e.flash),
+            sky_zenith: v4(e.sky_zenith, e.cloud),
+            sky_horizon: v4(e.sky_horizon, e.fog),
+            weather: [e.rain, e.snow, 0.0, 0.0],
+            ambient: v4(e.ambient, 0.55),
+            window_light: v4(e.window_light, 0.0),
+            window_rect: [w.x0, w.x1, w.z0, w.z1],
+            window_misc: [w.y, exposure(e, r), 0.0, 0.0],
+            lamp_pos: v4(r.lamp_pos, e.lamp),
+            lamp_color: v4(e.lamp_color, 4.5),
+            lamp_dir: v4(r.lamp_dir, 0.55),
+            ceil_pos: v4(r.ceiling_light, e.ceiling),
+            ceil_color: v4(e.ceiling_color, 9.0),
+            paper_tint: v4(e.paper_tint, e.contrast),
             shadow_rows,
             shadow_params,
-            book_extent: [ext.x, ext.y, g.cover_thickness, 0.0],
+            book_extent: [ext.x, ext.y, r.floor_z, 0.0],
         };
         queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
     }
@@ -564,7 +608,7 @@ impl BookRenderer {
         scene: &BookScene<'_>,
     ) {
         self.ensure_targets(device, target_size);
-        self.rebuild_static(device, queue, &scene.geometry);
+        self.rebuild_static(device, queue, &scene.geometry, scene.room);
 
         let footprint = scene.turning.map(|t| {
             let fp = build_turning_page(&scene.geometry, &t.curl, &mut self.scratch);
@@ -574,12 +618,18 @@ impl BookRenderer {
         self.turning_visible = footprint.is_some();
         self.write_globals(queue, scene, footprint);
 
-        let l = scene.lighting;
+        let e = scene.env;
         let paper = Vec4::new(MAT_PAPER, 1.0, 0.97, 0.0);
-        self.obj_desk
-            .set(queue, l.desk_color, Vec4::new(MAT_DESK, 0.0, 1.0, 0.0));
+        for (mat, obj, _) in &self.room {
+            let color = if *mat == RoomMaterial::Desk {
+                e.desk_color
+            } else {
+                Vec3::ONE
+            };
+            obj.set(queue, color, Vec4::new(mat.id(), 0.0, 1.0, 0.0));
+        }
         self.obj_cover
-            .set(queue, l.cover_color, Vec4::new(MAT_COVER, 0.0, 1.0, 0.0));
+            .set(queue, e.cover_color, Vec4::new(MAT_COVER, 0.0, 1.0, 0.0));
         self.obj_edges.set(
             queue,
             glam::Vec3::new(0.93, 0.9, 0.83),
@@ -604,7 +654,7 @@ impl BookRenderer {
         }
 
         let targets = self.targets.as_ref().expect("targets");
-        let bg = l.background;
+        let bg = Vec3::ZERO;
         let (view, resolve) = match &targets.msaa {
             Some(msaa) => (msaa, Some(target)),
             None => (target, None),
@@ -654,18 +704,19 @@ impl BookRenderer {
             }
         };
 
+        pass.set_bind_group(2, &self.blank_bg, &[]);
+        pass.set_bind_group(3, &self.blank_bg, &[]);
+        for (_, obj, mesh) in &self.room {
+            pass.set_bind_group(1, &obj.bind_group, &[]);
+            mesh.draw(&mut pass);
+        }
+
         let draws: [(
             &DrawObject,
             &DynamicMesh,
             &wgpu::BindGroup,
             &wgpu::BindGroup,
-        ); 5] = [
-            (
-                &self.obj_desk,
-                &self.mesh_desk,
-                &self.blank_bg,
-                &self.blank_bg,
-            ),
+        ); 4] = [
             (
                 &self.obj_cover,
                 &self.mesh_cover,
@@ -708,6 +759,38 @@ impl BookRenderer {
     fn textures_peek(&self, page: u32) -> Option<&wgpu::BindGroup> {
         self.textures.peek(page)
     }
+}
+
+/// Auto-exposure: estimate the light falling on the open book (mirroring the shader's
+/// lighting at the book's centre) and partially adapt to it, like eyes do. Bright
+/// daylight + lamp no longer washes the page out; at night the room stays dim but the
+/// lamp-lit page is readable.
+fn exposure(e: &EnvParams, r: &RoomLayout) -> f32 {
+    let p = Vec3::ZERO;
+    let lum = |c: Vec3| c.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+    let mut light = lum(e.ambient);
+    // Sun/moon through the window (hard test at the book's centre).
+    let w = &r.window;
+    if e.sun_dir.y > 0.02 {
+        let s = (w.y - p.y) / e.sun_dir.y;
+        let hit = p + e.sun_dir * s;
+        if hit.x > w.x0 && hit.x < w.x1 && hit.z > w.z0 && hit.z < w.z1 {
+            light += lum(e.sun_color) * e.sun_dir.z.max(0.0);
+        }
+    }
+    let wc = Vec3::new((w.x0 + w.x1) * 0.5, w.y, (w.z0 + w.z1) * 0.5);
+    let to_w = wc - p;
+    let d2 = to_w.length_squared();
+    let lw = to_w.normalize();
+    let area = (w.x1 - w.x0) * (w.z1 - w.z0);
+    light += lum(e.window_light) * area * lw.y.max(0.0) * (lw.z * 0.5 + 0.5) / (3.0 + d2) * 1.6;
+    let dl2 = r.lamp_pos.length_squared();
+    light += lum(e.lamp_color) * e.lamp * 1.7 / (1.0 + dl2 / (4.5 * 4.5))
+        * (r.lamp_pos.normalize().z).max(0.0);
+    let dc2 = r.ceiling_light.length_squared();
+    light += lum(e.ceiling_color) * e.ceiling * 3.0 / (1.0 + dc2 / 81.0)
+        * r.ceiling_light.normalize().z.max(0.0);
+    (0.95 / light.max(1e-3)).powf(0.7).clamp(0.45, 3.0)
 }
 
 fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {

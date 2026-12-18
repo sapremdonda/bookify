@@ -6,4 +6,6 @@
 
 mod hud;
 
-pub use hud::{BookView, Hud, HudAction, HudModel, RecentEntry, SidebarTab, TocItem, UpdateView};
+pub use hud::{
+    BookView, Hud, HudAction, HudModel, RecentEntry, RoomControls, SidebarTab, TocItem, UpdateView,
+};

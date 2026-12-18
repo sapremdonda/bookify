@@ -44,35 +44,120 @@ pub struct Vertex {
     pub pos: [f32; 3],
     pub normal: [f32; 3],
     pub uv: [f32; 2],
+    /// Linear RGB tint multiplied into the material colour (white for most things).
+    pub color: [f32; 4],
 }
 
 impl Vertex {
     pub fn new(pos: Vec3, normal: Vec3, uv: Vec2) -> Self {
+        Self::colored(pos, normal, uv, Vec3::ONE)
+    }
+
+    pub fn colored(pos: Vec3, normal: Vec3, uv: Vec2, color: Vec3) -> Self {
         Self {
             pos: pos.into(),
             normal: normal.into(),
             uv: uv.into(),
+            color: color.extend(1.0).into(),
         }
     }
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct Mesh {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
+    /// Colour given to vertices added by `quad` / `cuboid` / `cylinder`.
+    pub tint: Vec3,
+}
+
+impl Default for Mesh {
+    fn default() -> Self {
+        Self {
+            vertices: Vec::new(),
+            indices: Vec::new(),
+            tint: Vec3::ONE,
+        }
+    }
 }
 
 impl Mesh {
     pub fn clear(&mut self) {
         self.vertices.clear();
         self.indices.clear();
+        self.tint = Vec3::ONE;
+    }
+
+    /// Set the colour for subsequently added shapes.
+    pub fn with_tint(&mut self, tint: Vec3) -> &mut Self {
+        self.tint = tint;
+        self
+    }
+
+    /// Open cylinder / cone frustum around the Z axis at `center` (z = bottom), from
+    /// `r0` at the bottom to `r1` at height `h`; optional caps. Normals point outward.
+    pub fn cylinder(&mut self, center: Vec3, r0: f32, r1: f32, h: f32, segments: u32, caps: bool) {
+        let base = self.vertices.len() as u32;
+        let slope = (r0 - r1) / h.max(1e-6);
+        for i in 0..=segments {
+            let a = i as f32 / segments as f32 * std::f32::consts::TAU;
+            let (c, sn) = (a.cos(), a.sin());
+            let n = Vec3::new(c, sn, slope).normalize();
+            let u = i as f32 / segments as f32;
+            self.vertices.push(Vertex::colored(
+                center + Vec3::new(c * r0, sn * r0, 0.0),
+                n,
+                Vec2::new(u, 0.0),
+                self.tint,
+            ));
+            self.vertices.push(Vertex::colored(
+                center + Vec3::new(c * r1, sn * r1, h),
+                n,
+                Vec2::new(u, 1.0),
+                self.tint,
+            ));
+        }
+        for i in 0..segments {
+            let (a, b) = (base + 2 * i, base + 2 * i + 2);
+            self.indices
+                .extend_from_slice(&[a, b, b + 1, a, b + 1, a + 1]);
+        }
+        if caps {
+            for (z, r, n) in [(0.0, r0, -Vec3::Z), (h, r1, Vec3::Z)] {
+                let c0 = self.vertices.len() as u32;
+                self.vertices.push(Vertex::colored(
+                    center + Vec3::new(0.0, 0.0, z),
+                    n,
+                    Vec2::splat(0.5),
+                    self.tint,
+                ));
+                for i in 0..=segments {
+                    let a = i as f32 / segments as f32 * std::f32::consts::TAU;
+                    let p = center + Vec3::new(a.cos() * r, a.sin() * r, z);
+                    self.vertices.push(Vertex::colored(
+                        p,
+                        n,
+                        Vec2::new(a.cos(), a.sin()) * 0.5 + 0.5,
+                        self.tint,
+                    ));
+                }
+                for i in 0..segments {
+                    let (a, b) = (c0 + 1 + i, c0 + 2 + i);
+                    if n.z > 0.0 {
+                        self.indices.extend_from_slice(&[c0, a, b]);
+                    } else {
+                        self.indices.extend_from_slice(&[c0, b, a]);
+                    }
+                }
+            }
+        }
     }
 
     /// Append a quad `a b c d` (counter-clockwise seen from the normal side).
     pub fn quad(&mut self, a: Vec3, b: Vec3, c: Vec3, d: Vec3, n: Vec3) {
         let base = self.vertices.len() as u32;
         for (p, uv) in [(a, Vec2::ZERO), (b, Vec2::X), (c, Vec2::ONE), (d, Vec2::Y)] {
-            self.vertices.push(Vertex::new(p, n, uv));
+            self.vertices.push(Vertex::colored(p, n, uv, self.tint));
         }
         self.indices
             .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -475,20 +560,6 @@ pub fn build_cover(geom: &BookGeometry, mesh: &mut Mesh) {
     mesh.cuboid(
         Vec3::new(-hinge * 1.6, -ext.y, -t - 0.004),
         Vec3::new(hinge * 1.6, ext.y, -0.002),
-    );
-}
-
-/// Large desk quad under the book.
-pub fn build_desk(geom: &BookGeometry, mesh: &mut Mesh) {
-    mesh.clear();
-    let z = -geom.cover_thickness - 0.0045;
-    let s = 12.0;
-    mesh.quad(
-        Vec3::new(-s, -s, z),
-        Vec3::new(s, -s, z),
-        Vec3::new(s, s, z),
-        Vec3::new(-s, s, z),
-        Vec3::Z,
     );
 }
 

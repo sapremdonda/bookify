@@ -52,6 +52,36 @@ pub struct UpdateView<'a> {
     pub enabled: bool,
 }
 
+/// Room environment controls (mirrors `render_3d::EnvSettings` without depending on it).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoomControls {
+    pub follow_clock: bool,
+    /// 0..24
+    pub hour: f32,
+    /// Index into `HudModel::weathers`.
+    pub weather: usize,
+    pub lamp_on: bool,
+    pub lamp: f32,
+    pub ceiling_on: bool,
+    pub ceiling: f32,
+    pub night_paper: bool,
+}
+
+impl Default for RoomControls {
+    fn default() -> Self {
+        Self {
+            follow_clock: true,
+            hour: 15.0,
+            weather: 0,
+            lamp_on: true,
+            lamp: 0.8,
+            ceiling_on: false,
+            ceiling: 0.7,
+            night_paper: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct HudModel<'a> {
     pub book: Option<BookView<'a>>,
@@ -62,6 +92,11 @@ pub struct HudModel<'a> {
     /// Small diagnostic line (cache sizes, fps) shown in the help window.
     pub diagnostics: &'a str,
     pub update: UpdateView<'a>,
+    pub room: RoomControls,
+    pub weathers: &'a [&'a str],
+    /// Hour currently shown in the sky (for the clock readout).
+    pub sky_hour: f32,
+    pub look_around: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -80,7 +115,10 @@ pub enum HudAction {
         page: u32,
         text: String,
     },
-    ToggleLighting,
+    /// Desk lamp on/off (L).
+    ToggleLamp,
+    SetRoom(RoomControls),
+    ToggleLookAround,
     DismissStatus,
     /// Relaunch now so the staged update is installed.
     RestartToUpdate,
@@ -111,6 +149,7 @@ pub struct Hud {
     note_text: String,
     note_dirty: bool,
     token_input: String,
+    pub room_open: bool,
 }
 
 fn overlay_frame(night: bool) -> Frame {
@@ -190,6 +229,9 @@ impl Hud {
         if self.help_open {
             self.help(&ctx, model, &mut actions);
         }
+        if self.room_open {
+            self.room_panel(&ctx, model, &mut actions);
+        }
         actions
     }
 
@@ -226,13 +268,18 @@ impl Hud {
                             }
                         }
                         ui.separator();
-                        let light = if model.night { "☀ Day" } else { "🌙 Night" };
+                        ui.toggle_value(&mut self.room_open, "🏠 Room")
+                            .on_hover_text("Time of day, weather and lights");
+                        let lamp = if model.room.lamp_on { "💡 Lamp on" } else { "💡 Lamp off" };
+                        if ui.selectable_label(model.room.lamp_on, lamp).on_hover_text("Desk lamp (L)").clicked() {
+                            actions.push(HudAction::ToggleLamp);
+                        }
                         if ui
-                            .button(light)
-                            .on_hover_text("Toggle reading light (L)")
+                            .selectable_label(model.look_around, "👀 Look around")
+                            .on_hover_text("Sit back and look around the room (V). Right-drag to turn your head.")
                             .clicked()
                         {
-                            actions.push(HudAction::ToggleLighting);
+                            actions.push(HudAction::ToggleLookAround);
                         }
                         if ui
                             .button("➖")
@@ -592,10 +639,13 @@ impl Hud {
                             ("← → PgUp PgDn Space", "flip"),
                             ("Home / End", "first / last page"),
                             ("Ctrl + wheel, + / −", "zoom at cursor"),
-                            ("Right / middle drag", "pan"),
-                            ("0 or double-click", "reset view"),
+                            ("Right drag", "orbit the desk / turn your head"),
+                            ("Middle drag", "pan"),
+                            ("0", "back to the book"),
+                            ("V", "look around the room"),
                             ("B", "bookmark"),
-                            ("L", "warm paper / night light"),
+                            ("L / C", "desk lamp / ceiling light"),
+                            ("W", "change the weather"),
                             ("H", "hide / show HUD"),
                             ("Ctrl+O", "open PDF"),
                             ("F11", "fullscreen"),
@@ -616,6 +666,80 @@ impl Hud {
 }
 
 impl Hud {
+    fn room_panel(
+        &mut self,
+        ctx: &egui::Context,
+        model: &HudModel<'_>,
+        actions: &mut Vec<HudAction>,
+    ) {
+        let mut open = self.room_open;
+        let mut r = model.room;
+        egui::Window::new("🏠 Room")
+            .anchor(Align2::LEFT_TOP, Vec2::new(10.0, 60.0))
+            .default_width(280.0)
+            .collapsible(false)
+            .resizable(false)
+            .frame(overlay_frame(model.night))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                let h = model.sky_hour;
+                ui.label(
+                    RichText::new(format!(
+                        "Time  {:02}:{:02}",
+                        h as u32 % 24,
+                        ((h.fract()) * 60.0) as u32
+                    ))
+                    .strong(),
+                );
+                ui.checkbox(&mut r.follow_clock, "Follow my clock");
+                ui.add_enabled(
+                    !r.follow_clock,
+                    egui::Slider::new(&mut r.hour, 0.0..=23.99)
+                        .text("hour")
+                        .custom_formatter(|v, _| {
+                            format!("{:02}:{:02}", v as u32, (v.fract() * 60.0) as u32)
+                        }),
+                );
+                ui.separator();
+                ui.label(RichText::new("Weather").strong());
+                ui.horizontal_wrapped(|ui| {
+                    for (i, name) in model.weathers.iter().enumerate() {
+                        ui.selectable_value(&mut r.weather, i, *name);
+                    }
+                });
+                ui.separator();
+                ui.label(RichText::new("Lights").strong());
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut r.lamp_on, "Desk lamp");
+                    ui.add_enabled(
+                        r.lamp_on,
+                        egui::Slider::new(&mut r.lamp, 0.05..=1.0).show_value(false),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut r.ceiling_on, "Ceiling light");
+                    ui.add_enabled(
+                        r.ceiling_on,
+                        egui::Slider::new(&mut r.ceiling, 0.05..=1.0).show_value(false),
+                    );
+                });
+                ui.checkbox(&mut r.night_paper, "Night paper (warmer, softer pages)");
+                ui.separator();
+                let look = if model.look_around {
+                    "📖 Back to the book"
+                } else {
+                    "👀 Look around the room"
+                };
+                if ui.button(look).clicked() {
+                    actions.push(HudAction::ToggleLookAround);
+                }
+            });
+        self.room_open = open;
+        if r != model.room {
+            actions.push(HudAction::SetRoom(r));
+        }
+    }
+
     fn updates_section(
         ui: &mut Ui,
         u: &UpdateView<'_>,
@@ -703,6 +827,10 @@ mod tests {
             status: None,
             diagnostics: "",
             update: UpdateView::default(),
+            room: RoomControls::default(),
+            weathers: &["Clear", "Rain"],
+            sky_hour: 13.5,
+            look_around: false,
         };
         assert!(run(&mut hud, &model).is_empty());
         assert!(hud.shelf_open);
@@ -713,6 +841,7 @@ mod tests {
         let mut hud = Hud::new();
         hud.sidebar_open = true;
         hud.help_open = true;
+        hud.room_open = true;
         let toc = [TocItem {
             title: "Intro".into(),
             page: Some(0),
@@ -749,6 +878,10 @@ mod tests {
                     has_token: true,
                     enabled: true,
                 },
+                room: RoomControls::default(),
+                weathers: &["Clear", "Rain"],
+                sky_hour: 22.25,
+                look_around: true,
             };
             run(&mut hud, &model);
         }
