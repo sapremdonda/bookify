@@ -34,6 +34,8 @@ pub struct UpdateState {
     pub status_text: String,
     pub has_token: bool,
     proxy: EventLoopProxy<UserEvent>,
+    /// Background checker (every 5 s); `None` until started or when disabled.
+    updater: Option<Updater>,
 }
 
 impl UpdateState {
@@ -48,6 +50,7 @@ impl UpdateState {
             status_text: String::new(),
             has_token: updater::token::load().is_some(),
             proxy,
+            updater: None,
         };
         s.set(initial);
         s
@@ -68,7 +71,7 @@ impl UpdateState {
                 "The repository isn't publicly visible; add a GitHub token below.".into()
             }
             UpdateStatus::Checking => "Checking GitHub for updates…".into(),
-            UpdateStatus::UpToDate(_) => "Up to date.".into(),
+            UpdateStatus::UpToDate(_) => "Up to date. Checking every few seconds.".into(),
             UpdateStatus::Downloading(v) => format!("Downloading {v}…"),
             UpdateStatus::Ready(v) => {
                 format!("{v} is ready. Restart to install it (or it installs on next launch).")
@@ -79,10 +82,16 @@ impl UpdateState {
     }
 
     /// Start a background check (no-op for developer builds or when disabled).
+    /// Start the background checker (first check now, then every 5 seconds), or, if it
+    /// is already running, check again immediately.
     pub fn check(&mut self) {
         self.has_token = updater::token::load().is_some();
         if disabled_by_user() {
             self.set(UpdateStatus::Disabled("BOOKIFY_NO_UPDATE is set".into()));
+            return;
+        }
+        if let Some(u) = &self.updater {
+            u.check_now();
             return;
         }
         let config = UpdateConfig {
@@ -91,9 +100,13 @@ impl UpdateState {
             staging_dir: staging_dir(),
         };
         let proxy = self.proxy.clone();
-        Updater::spawn(config, move |status| {
-            let _ = proxy.send_event(UserEvent::Update(status));
-        });
+        self.updater = Some(Updater::start(
+            config,
+            updater::DEFAULT_INTERVAL,
+            move |status| {
+                let _ = proxy.send_event(UserEvent::Update(status));
+            },
+        ));
     }
 
     pub fn save_token(&mut self, token: &str) -> Result<(), String> {

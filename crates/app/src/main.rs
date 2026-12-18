@@ -13,6 +13,7 @@ mod gpu;
 mod paths;
 mod reader;
 mod room_settings;
+mod sounds;
 mod updates;
 mod window_size;
 

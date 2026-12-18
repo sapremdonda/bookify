@@ -7,5 +7,6 @@
 mod hud;
 
 pub use hud::{
-    BookView, Hud, HudAction, HudModel, RecentEntry, RoomControls, SidebarTab, TocItem, UpdateView,
+    BookView, Hud, HudAction, HudModel, RecentEntry, RoomControls, SidebarTab, SoundView, TocItem,
+    UpdateView,
 };

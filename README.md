@@ -54,7 +54,9 @@ To build the installer locally, install [Inno Setup 6](https://jrsoftware.org/is
 
 ### Automatic updates
 
-On every launch Bookify checks the repository's latest GitHub release. If it is newer than the running build, the update downloads in the background and is checked against GitHub's SHA-256 digest. The top bar then shows **⬆ Restart to update**. If you don't restart, the update installs on the next launch, before PDFium is loaded: `bookify.exe` and `pdfium.dll` are replaced next to the running exe and the app restarts itself.
+While Bookify is open it checks for a new release every 5 seconds. Each check is a single lightweight request to `github.com/<repo>/releases/latest`, which redirects to the newest tag; it does not use GitHub's REST API, so it doesn't run into the 60-requests-per-hour anonymous API limit. The API is called once per new release, to get the download details. If GitHub or the network has trouble, checks back off to at most every 5 minutes and recover automatically.
+
+When a check finds a release newer than the running build, the update downloads in the background and is checked against GitHub's SHA-256 digest. The top bar then shows **⬆ Restart to update**. If you don't restart, the update installs on the next launch, before PDFium is loaded: `bookify.exe` and `pdfium.dll` are replaced next to the running exe and the app restarts itself.
 
 No setup is needed while the repository is public: release checks and downloads are anonymous. If it is ever made private again, give each PC a fine-grained token limited to this repository with **Contents: Read-only**, entered under **❓ → Updates → GitHub token** (stored in Windows Credential Manager).
 
@@ -204,6 +206,7 @@ env_logger        = "0.11.13"
 | `B` | Bookmark the current spread |
 | `L` / `C` | Desk lamp / ceiling light on or off |
 | `W` | Next weather (clear, cloudy, rain, storm, snow, fog) |
+| `M` | Mute or unmute sound |
 | `H` | Hide or show the HUD |
 | `Ctrl+O` | Open a PDF |
 | `F11`, `Esc` | Fullscreen; close panels |
@@ -218,6 +221,19 @@ The book sits on a desk in front of a window. Behind you are a bed, a bookshelf 
 * **Sunlight** only enters where the window opening allows. The frame and its bars cast a moving patch of light across the desk, floor and walls through the day.
 * **Lighting:** the desk lamp is a spotlight aimed at the book; the ceiling light lights the whole room.
 * **Exposure** adapts to the light on the page, so it stays readable in bright sun and by lamplight at night.
+
+### Sound
+
+All sound is synthesised live (crate `audio`); no audio files ship with the app.
+
+* **Weather:** rain hiss and droplets, wind that gusts harder in storms and snow, and thunder that rolls in after each lightning flash. Closer strikes are louder and arrive sooner.
+* **Time of day:** birds sing in daylight, most around dawn; crickets chirp at night. Both go quiet in bad weather.
+* **Book and room:** paper sounds when you pick up and turn a page, and a click from the lamp and ceiling-light switches.
+* Outdoor sounds are muffled as if heard through the window glass.
+* **🔊 / M** mutes. The volume slider is in the **🏠 Room** panel, and both are remembered between launches.
+* With no audio device, the app simply runs silently.
+
+To listen to each sound without the app: `cargo run -p audio --example render_wav -- out_dir` writes WAV files.
 
 ---
 
@@ -237,7 +253,7 @@ The schema is versioned with `PRAGMA user_version` (append to `MIGRATIONS` in `l
 ## Development
 
 ```bash
-cargo test --workspace                 # 50 unit tests: spreads, SQLite, cache, mips, engine, curl, turn FSM, camera, room, environment, HUD, updater
+cargo test --workspace                 # 59 unit tests: spreads, SQLite, cache, mips, engine, curl, turn FSM, camera, room, environment, sound, HUD, updater
 cargo clippy --workspace --all-targets
 
 # PDF pipeline without a GPU: prints metadata + outline, writes page.ppm

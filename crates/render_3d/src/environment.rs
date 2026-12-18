@@ -287,6 +287,8 @@ pub struct Environment {
     next_flash: f32,
     flash: f32,
     rng: u32,
+    /// Set when a lightning flash starts; taken by the sound engine for thunder.
+    lightning: Option<f32>,
     /// Hour used when `follow_clock` is set (fed by the app from the local clock).
     clock_hour: f32,
 }
@@ -305,6 +307,7 @@ impl Environment {
             next_flash: 6.0,
             flash: 0.0,
             rng: 0x9e37_79b9,
+            lightning: None,
             clock_hour,
         }
     }
@@ -327,6 +330,17 @@ impl Environment {
     }
 
     /// Whether the scene needs continuous redraws (moving clouds, rain, snow…).
+    /// A lightning flash that just happened (its loudness 0..1), if any. Each flash is
+    /// returned once.
+    pub fn take_lightning(&mut self) -> Option<f32> {
+        self.lightning.take()
+    }
+
+    /// Whether it is day (0) or night (1) outside, smoothed.
+    pub fn night(&self) -> f32 {
+        self.current.night
+    }
+
     pub fn is_animated(&self) -> bool {
         let w = self.settings.weather;
         w != Weather::Clear || self.current.cloud > 0.2 || self.flash > 0.0
@@ -351,6 +365,9 @@ impl Environment {
             self.next_flash -= dt;
             if self.next_flash <= 0.0 {
                 self.flash = 1.0;
+                // Loudness 0.4..1: some strikes are close, some far away.
+                let loudness = 0.4 + self.rand() * 0.6;
+                self.lightning = Some(loudness);
                 self.next_flash = if self.rand() < 0.35 {
                     0.25
                 } else {

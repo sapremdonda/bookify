@@ -82,6 +82,26 @@ impl Default for RoomControls {
     }
 }
 
+/// Sound state shown in the HUD.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SoundView {
+    /// False when no audio output device was found.
+    pub available: bool,
+    pub muted: bool,
+    /// 0..1
+    pub volume: f32,
+}
+
+impl Default for SoundView {
+    fn default() -> Self {
+        Self {
+            available: true,
+            muted: false,
+            volume: 0.8,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct HudModel<'a> {
     pub book: Option<BookView<'a>>,
@@ -97,6 +117,7 @@ pub struct HudModel<'a> {
     /// Hour currently shown in the sky (for the clock readout).
     pub sky_hour: f32,
     pub look_around: bool,
+    pub sound: SoundView,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -118,6 +139,9 @@ pub enum HudAction {
     /// Desk lamp on/off (L).
     ToggleLamp,
     SetRoom(RoomControls),
+    /// Sound on/off (M).
+    ToggleMute,
+    SetVolume(f32),
     ToggleLookAround,
     DismissStatus,
     /// Relaunch now so the staged update is installed.
@@ -297,6 +321,18 @@ impl Hud {
                             .clicked()
                         {
                             actions.push(HudAction::Zoom(0.8));
+                        }
+                        let (icon, tip) = match (model.sound.available, model.sound.muted) {
+                            (false, _) => ("🔇", "No audio device found"),
+                            (true, true) => ("🔇", "Sound is muted. Click or press M to unmute"),
+                            (true, false) => ("🔊", "Mute sound (M)"),
+                        };
+                        if ui
+                            .add_enabled(model.sound.available, egui::Button::selectable(model.sound.muted, icon))
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            actions.push(HudAction::ToggleMute);
                         }
                         ui.toggle_value(&mut self.help_open, "❓")
                             .on_hover_text("Controls, version and updates");
@@ -646,6 +682,7 @@ impl Hud {
                             ("B", "bookmark"),
                             ("L / C", "desk lamp / ceiling light"),
                             ("W", "change the weather"),
+                            ("M", "mute / unmute sound"),
                             ("H", "hide / show HUD"),
                             ("Ctrl+O", "open PDF"),
                             ("F11", "fullscreen"),
@@ -724,6 +761,29 @@ impl Hud {
                     );
                 });
                 ui.checkbox(&mut r.night_paper, "Night paper (warmer, softer pages)");
+                ui.separator();
+                ui.label(RichText::new("Sound").strong());
+                ui.add_enabled_ui(model.sound.available, |ui| {
+                    ui.horizontal(|ui| {
+                        let mut on = !model.sound.muted;
+                        if ui.checkbox(&mut on, "Sound").changed() {
+                            actions.push(HudAction::ToggleMute);
+                        }
+                        let mut vol = model.sound.volume;
+                        let slider = ui.add_enabled(
+                            on,
+                            egui::Slider::new(&mut vol, 0.0..=1.0)
+                                .show_value(false)
+                                .text("volume"),
+                        );
+                        if slider.changed() {
+                            actions.push(HudAction::SetVolume(vol));
+                        }
+                    });
+                    if !model.sound.available {
+                        ui.weak("No audio output device found.");
+                    }
+                });
                 ui.separator();
                 let look = if model.look_around {
                     "📖 Back to the book"
@@ -831,6 +891,7 @@ mod tests {
             weathers: &["Clear", "Rain"],
             sky_hour: 13.5,
             look_around: false,
+            sound: SoundView::default(),
         };
         assert!(run(&mut hud, &model).is_empty());
         assert!(hud.shelf_open);
@@ -882,6 +943,11 @@ mod tests {
                 weathers: &["Clear", "Rain"],
                 sky_hour: 22.25,
                 look_around: true,
+                sound: SoundView {
+                    available: true,
+                    muted: true,
+                    volume: 0.5,
+                },
             };
             run(&mut hud, &model);
         }

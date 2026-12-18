@@ -16,6 +16,7 @@ render_3d.workspace = true
 book_state.workspace = true
 ui_hud.workspace = true
 updater.workspace = true
+audio.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 egui.workspace = true

@@ -11,7 +11,7 @@ use render_3d::{
     BookGeometry, BookRenderer, BookScene, Camera, CameraMode, EnvSettings, Environment, PageSlot,
     RoomLayout, TurnDir,
 };
-use ui_hud::{BookView, Hud, HudAction, HudModel, RecentEntry, UpdateView};
+use ui_hud::{BookView, Hud, HudAction, HudModel, RecentEntry, SoundView, UpdateView};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
@@ -91,6 +91,8 @@ pub struct App {
     loading_pages: usize,
     frame_ms: f32,
     updates: UpdateState,
+    audio: audio::Audio,
+    page_sounds: crate::sounds::PageSounds,
     exit_requested: bool,
 }
 
@@ -121,6 +123,8 @@ impl App {
         log::info!("library: {}", db_path.display());
 
         let room = RoomLayout::new(&BookGeometry::new(0.75, 60, 0.5));
+        let (volume, muted) = crate::sounds::load_settings(&library);
+        let audio = audio::Audio::start(volume, muted);
         let env = Environment::new(
             crate::room_settings::load(&library),
             crate::room_settings::local_hour(),
@@ -147,6 +151,8 @@ impl App {
             loading_pages: 0,
             frame_ms: 0.0,
             updates,
+            audio,
+            page_sounds: Default::default(),
             exit_requested: false,
         };
         app.refresh_recent();
@@ -285,6 +291,13 @@ impl App {
         let mut s = self.env.settings;
         f(&mut s);
         if s != self.env.settings {
+            let old = self.env.settings;
+            if s.lamp_on != old.lamp_on {
+                self.audio.play(audio::Sfx::Switch { on: s.lamp_on });
+            }
+            if s.ceiling_on != old.ceiling_on {
+                self.audio.play(audio::Sfx::Switch { on: s.ceiling_on });
+            }
             self.env.settings = s;
             crate::room_settings::save(&self.library, &s);
         }
@@ -336,6 +349,15 @@ impl App {
                 self.update_room(|s| *s = new);
             }
             HudAction::ToggleLookAround => self.camera.toggle_look_around(),
+            HudAction::ToggleMute => {
+                let m = !self.audio.muted();
+                self.audio.set_muted(m);
+                crate::sounds::save_settings(&self.library, &self.audio);
+            }
+            HudAction::SetVolume(v) => {
+                self.audio.set_volume(v);
+                crate::sounds::save_settings(&self.library, &self.audio);
+            }
             HudAction::DismissStatus => self.status = None,
             HudAction::RestartToUpdate => {
                 self.save_progress();
@@ -420,6 +442,7 @@ impl App {
                 "c" | "C" if !ctrl => self.update_room(|s| s.ceiling_on = !s.ceiling_on),
                 "w" | "W" => self.update_room(|s| s.weather = s.weather.next()),
                 "v" | "V" => self.camera.toggle_look_around(),
+                "m" | "M" => self.apply(HudAction::ToggleMute),
                 "h" | "H" => self.hud.visible = !self.hud.visible,
                 "0" => self.camera.reset(),
                 "+" | "=" => self.apply(HudAction::Zoom(0.8)),
@@ -564,6 +587,11 @@ impl App {
         self.camera.update(dt);
         self.env.set_clock_hour(crate::room_settings::local_hour());
         let lighting_busy = self.env.update(dt);
+        // Sound follows the room and the book.
+        self.audio.set_ambience(crate::sounds::ambience(&self.env));
+        crate::sounds::thunder(&mut self.env, &self.audio);
+        self.page_sounds
+            .update(self.reader.as_ref().map(|r| &r.turner), &self.audio);
         if let Some((_, at)) = &self.status {
             if at.elapsed() > Duration::from_secs(8) && self.pending_open.is_none() {
                 self.status = None;
@@ -627,6 +655,11 @@ impl App {
             weathers: &self.weather_names,
             sky_hour: self.env.hour(),
             look_around: self.camera.mode() == CameraMode::LookAround,
+            sound: SoundView {
+                available: self.audio.is_available(),
+                muted: self.audio.muted(),
+                volume: self.audio.volume(),
+            },
         };
         let hud = &mut self.hud;
         let mut actions = Vec::new();

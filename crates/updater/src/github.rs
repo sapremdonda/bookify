@@ -85,8 +85,51 @@ impl Client {
         let resp = req.call().map_err(|e| UpdateError::Http(e.to_string()))?;
         match resp.status().as_u16() {
             200..=299 => Ok(resp),
+            403 | 429
+                if resp
+                    .headers()
+                    .get("x-ratelimit-remaining")
+                    .is_some_and(|v| v == "0") =>
+            {
+                Err(UpdateError::RateLimited)
+            }
+            429 => Err(UpdateError::RateLimited),
             code @ (401 | 403) => Err(UpdateError::Unauthorized(code)),
             404 => Err(UpdateError::NoRelease),
+            code => Err(UpdateError::Http(format!("HTTP {code} from {url}"))),
+        }
+    }
+
+    /// Cheap "what is the latest release tag?" check that does not use the REST API (so
+    /// it does not count against GitHub's 60-requests-per-hour anonymous API limit):
+    /// `github.com/<repo>/releases/latest` redirects to `…/releases/tag/<tag>`.
+    /// Returns `Ok(None)` if the repository has no releases, `NoRelease` if it is not
+    /// publicly visible.
+    pub fn latest_tag_via_web(&self) -> Result<Option<String>, UpdateError> {
+        let url = format!("https://github.com/{}/releases/latest", self.repo);
+        let resp = self
+            .agent
+            .head(&url)
+            .config()
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .build()
+            .call()
+            .map_err(|e| UpdateError::Http(e.to_string()))?;
+        match resp.status().as_u16() {
+            301 | 302 | 303 | 307 | 308 => {
+                let loc = resp
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                Ok(loc
+                    .split("/releases/tag/")
+                    .nth(1)
+                    .map(|t| t.trim_end_matches('/').to_owned()))
+            }
+            404 => Err(UpdateError::NoRelease),
+            429 => Err(UpdateError::RateLimited),
             code => Err(UpdateError::Http(format!("HTTP {code} from {url}"))),
         }
     }
