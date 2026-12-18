@@ -14,6 +14,7 @@ mod paths;
 mod reader;
 mod room_settings;
 mod updates;
+mod window_size;
 
 use std::path::PathBuf;
 

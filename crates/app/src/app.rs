@@ -774,11 +774,32 @@ impl ApplicationHandler<UserEvent> for App {
         if self.gfx.is_some() {
             return;
         }
-        let attrs = Window::default_attributes()
+        // Always start as a normal window that fits on the screen, centred: never
+        // fullscreen or maximised, and never larger than the monitor.
+        let mut attrs = Window::default_attributes()
             .with_title("Bookify")
-            .with_inner_size(winit::dpi::LogicalSize::new(1360.0, 860.0))
-            .with_min_inner_size(winit::dpi::LogicalSize::new(640.0, 420.0))
+            .with_maximized(false)
+            .with_fullscreen(None)
+            .with_min_inner_size(winit::dpi::LogicalSize::new(
+                crate::window_size::MIN.0,
+                crate::window_size::MIN.1,
+            ))
             .with_window_icon(window_icon());
+        let monitor = event_loop
+            .primary_monitor()
+            .or_else(|| event_loop.available_monitors().next());
+        if let Some(m) = monitor {
+            let (size, pos) = crate::window_size::fit(
+                (m.size().width, m.size().height),
+                (m.position().x, m.position().y),
+                m.scale_factor(),
+            );
+            attrs = attrs
+                .with_inner_size(winit::dpi::PhysicalSize::new(size.0, size.1))
+                .with_position(winit::dpi::PhysicalPosition::new(pos.0, pos.1));
+        } else {
+            attrs = attrs.with_inner_size(winit::dpi::LogicalSize::new(1100.0, 700.0));
+        }
         let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
 
         let instance =
