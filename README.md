@@ -224,7 +224,7 @@ The book sits on a desk in front of a window. Behind you are a bed, a bookshelf 
 
 ### Sound
 
-All sound is synthesised live (crate `audio`); no audio files ship with the app.
+Each sound plays a **recording** if one is in `assets/sounds/` (built into the exe) or in your `%APPDATA%\bookify\Bookify\data\sounds\` folder (loaded at launch, for trying sounds without rebuilding). Otherwise a **synthesised** fallback plays. File names, formats and licensing rules are in [`assets/sounds/README.md`](assets/sounds/README.md). **❓ → Controls** shows which sounds are recorded.
 
 * **Weather:** rain hiss and droplets, wind that gusts harder in storms and snow, and thunder that rolls in after each lightning flash. Closer strikes are louder and arrive sooner.
 * **Time of day:** birds sing in daylight, most around dawn; crickets chirp at night. Both go quiet in bad weather.
@@ -233,7 +233,7 @@ All sound is synthesised live (crate `audio`); no audio files ship with the app.
 * **🔊 / M** mutes. The volume slider is in the **🏠 Room** panel, and both are remembered between launches.
 * With no audio device, the app simply runs silently.
 
-To listen to each sound without the app: `cargo run -p audio --example render_wav -- out_dir` writes WAV files.
+To hear the synthesised fallbacks without the app: `cargo run -p audio --example render_wav -- out_dir` writes WAV files.
 
 ---
 
@@ -253,7 +253,7 @@ The schema is versioned with `PRAGMA user_version` (append to `MIGRATIONS` in `l
 ## Development
 
 ```bash
-cargo test --workspace                 # 59 unit tests: spreads, SQLite, cache, mips, engine, curl, turn FSM, camera, room, environment, sound, HUD, updater
+cargo test --workspace                 # 65 unit tests: spreads, SQLite, cache, mips, engine, curl, turn FSM, camera, room, environment, sound, HUD, updater
 cargo clippy --workspace --all-targets
 
 # PDF pipeline without a GPU: prints metadata + outline, writes page.ppm

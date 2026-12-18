@@ -124,7 +124,8 @@ impl App {
 
         let room = RoomLayout::new(&BookGeometry::new(0.75, 60, 0.5));
         let (volume, muted) = crate::sounds::load_settings(&library);
-        let audio = audio::Audio::start(volume, muted);
+        let audio =
+            audio::Audio::start(volume, muted, Some(crate::paths::data_dir().join("sounds")));
         let env = Environment::new(
             crate::room_settings::load(&library),
             crate::room_settings::local_hour(),
@@ -616,13 +617,14 @@ impl App {
         let (gpu_pages, gpu_bytes) = g.book.textures().stats();
         let (ram_pages, ram_bytes) = self.engine.cache_stats();
         let diagnostics = format!(
-            "{} · {:.1} ms/frame · GPU cache {} pages / {} MiB · RAM cache {} pages / {} MiB",
+            "{} · {:.1} ms/frame · GPU cache {} pages / {} MiB · RAM cache {} pages / {} MiB\nSound: {}",
             g.gpu.adapter_info.name,
             self.frame_ms,
             gpu_pages,
             gpu_bytes >> 20,
             ram_pages,
-            ram_bytes >> 20
+            ram_bytes >> 20,
+            self.audio.summary()
         );
         let book_view = self.reader.as_ref().map(|r| {
             let (left, right) = r.visible_pages();

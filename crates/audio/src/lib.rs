@@ -1,19 +1,27 @@
 //! `audio` — Bookify's sound: weather, crickets, birds, page turns and light switches.
 //!
-//! All sound is synthesised in [`synth`]; this module plays it on the default output
-//! device with `cpal` (WASAPI on Windows). If there is no usable device the app keeps
-//! running silently.
+//! Each sound can be a **recording** (see [`samples`]: files in `assets/sounds/`, embedded
+//! at build time, or in the user's `sounds` folder) or, where no recording exists, a
+//! **synthesised** fallback ([`synth`]). Sound plays on the default output device with
+//! `cpal` (WASAPI on Windows); without a usable device the app keeps running silently.
 //!
 //! The UI thread never blocks on the audio thread: changes are posted to a small shared
 //! struct that the audio callback picks up with `try_lock` at the start of each buffer.
 
+pub mod samples;
 pub mod synth;
 
+mod embedded {
+    include!(concat!(env!("OUT_DIR"), "/embedded_sounds.rs"));
+}
+
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::Mutex;
 
+pub use samples::{SampleBank, Slot};
 pub use synth::{Ambience, Sfx, Synth};
 
 #[derive(Default)]
@@ -22,6 +30,7 @@ struct Control {
     sfx: Vec<Sfx>,
     volume: Option<f32>,
     muted: Option<bool>,
+    bank: Option<Arc<SampleBank>>,
 }
 
 pub struct Audio {
@@ -32,20 +41,33 @@ pub struct Audio {
     last_ambience: Ambience,
     muted: bool,
     volume: f32,
+    /// Which sounds are recorded vs synthesised (shown in the help window).
+    summary: Arc<Mutex<String>>,
 }
 
 impl Audio {
     /// Open the default output device. Never fails: without a device, sound is a no-op.
-    pub fn start(volume: f32, muted: bool) -> Self {
+    ///
+    /// Recordings (embedded ones, then any in `user_sounds`) are decoded on a background
+    /// thread and swapped in when ready; until then the synthesised sounds play.
+    pub fn start(volume: f32, muted: bool, user_sounds: Option<PathBuf>) -> Self {
         let control = Arc::new(Mutex::new(Control {
             volume: Some(volume),
             muted: Some(muted),
             ..Default::default()
         }));
+        let summary = Arc::new(Mutex::new(String::from("loading sounds…")));
         let stream = match open_stream(control.clone()) {
-            Ok(s) => Some(s),
+            Ok((stream, rate)) => {
+                let (control, summary) = (control.clone(), summary.clone());
+                let _ = std::thread::Builder::new()
+                    .name("sound-loader".into())
+                    .spawn(move || load_bank(rate, user_sounds, &control, &summary));
+                Some(stream)
+            }
             Err(e) => {
                 log::warn!("sound disabled: {e}");
+                *summary.lock() = format!("no sound: {e}");
                 None
             }
         };
@@ -55,11 +77,17 @@ impl Audio {
             last_ambience: Ambience::default(),
             muted,
             volume,
+            summary,
         }
     }
 
     pub fn is_available(&self) -> bool {
         self.stream.is_some()
+    }
+
+    /// e.g. "recorded: crickets, thunder · synthesised: wind".
+    pub fn summary(&self) -> String {
+        self.summary.lock().clone()
     }
 
     pub fn set_ambience(&mut self, a: Ambience) {
@@ -102,6 +130,31 @@ impl Audio {
     }
 }
 
+fn load_bank(
+    rate: u32,
+    user_sounds: Option<PathBuf>,
+    control: &Mutex<Control>,
+    summary: &Mutex<String>,
+) {
+    let started = std::time::Instant::now();
+    let embedded: Vec<(String, Vec<u8>)> = embedded::EMBEDDED
+        .iter()
+        .map(|(n, b)| (n.to_string(), b.to_vec()))
+        .collect();
+    let user = user_sounds
+        .as_deref()
+        .map(samples::read_folder)
+        .unwrap_or_default();
+    let (bank, problems) = SampleBank::load(&[embedded, user], rate);
+    for p in &problems {
+        log::warn!("sound file skipped: {p}");
+    }
+    let text = bank.summary();
+    log::info!("sounds ({:?}): {text}", started.elapsed());
+    *summary.lock() = text;
+    control.lock().bank = Some(Arc::new(bank));
+}
+
 /// Everything the audio callback owns.
 struct Callback {
     control: Arc<Mutex<Control>>,
@@ -123,6 +176,9 @@ impl Callback {
             if let Some(m) = c.muted.take() {
                 self.synth.muted = m;
             }
+            if let Some(bank) = c.bank.take() {
+                self.synth.set_bank(bank);
+            }
             for s in c.sfx.drain(..) {
                 self.synth.trigger(s);
             }
@@ -133,7 +189,7 @@ impl Callback {
     }
 }
 
-fn open_stream(control: Arc<Mutex<Control>>) -> Result<cpal::Stream, String> {
+fn open_stream(control: Arc<Mutex<Control>>) -> Result<(cpal::Stream, u32), String> {
     let host = cpal::default_host();
     let device = host
         .default_output_device()
@@ -180,5 +236,23 @@ fn open_stream(control: Arc<Mutex<Control>>) -> Result<cpal::Stream, String> {
         channels,
         supported.sample_format()
     );
-    Ok(stream)
+    Ok((stream, config.sample_rate))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every recording committed to `assets/sounds/` must decode and map to a sound,
+    /// so a broken or misnamed file fails CI instead of silently falling back.
+    #[test]
+    fn embedded_recordings_decode() {
+        for (name, bytes) in embedded::EMBEDDED {
+            assert!(
+                !samples::slots_for_file(name).is_empty(),
+                "{name}: name doesn't match any sound (see assets/sounds/README.md)"
+            );
+            samples::decode(bytes.to_vec(), name).unwrap_or_else(|e| panic!("{e}"));
+        }
+    }
 }

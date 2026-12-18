@@ -13,6 +13,9 @@
 //! outside the room; the page and switch are dry and close.
 
 use std::f32::consts::TAU;
+use std::sync::Arc;
+
+use crate::samples::{Clip, SampleBank, Slot};
 
 /// Continuous sound levels (0..1), derived from the room environment.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -157,6 +160,15 @@ enum Voice {
         pan: f32,
         phase: f32,
     },
+    /// A recorded one-shot (thunder, page, switch).
+    Clip {
+        clip: Arc<Clip>,
+        pos: f64,
+        rate: f64,
+        gain: f32,
+        delay: f32,
+        outdoor: bool,
+    },
 }
 
 impl Voice {
@@ -164,6 +176,30 @@ impl Voice {
     fn sample(&mut self, rng: &mut Rng, sr: f32) -> ((f32, f32, bool), bool) {
         let dt = 1.0 / sr;
         match self {
+            Voice::Clip {
+                clip,
+                pos,
+                rate,
+                gain,
+                delay,
+                outdoor,
+            } => {
+                if *delay > 0.0 {
+                    *delay -= dt;
+                    return ((0.0, 0.0, *outdoor), false);
+                }
+                let n = clip.frames.len();
+                let i = *pos as usize;
+                if i + 1 >= n {
+                    return ((0.0, 0.0, *outdoor), true);
+                }
+                let t = (*pos - i as f64) as f32;
+                let (a, b) = (clip.frames[i], clip.frames[i + 1]);
+                *pos += *rate;
+                let l = (a[0] + (b[0] - a[0]) * t) * *gain;
+                let r = (a[1] + (b[1] - a[1]) * t) * *gain;
+                ((l, r, *outdoor), false)
+            }
             Voice::Paper {
                 t,
                 dur,
@@ -257,6 +293,20 @@ impl Voice {
     }
 }
 
+/// Plays a recorded loop forever.
+struct LoopPlayer {
+    clip: Arc<Clip>,
+    pos: usize,
+}
+
+impl LoopPlayer {
+    fn next(&mut self) -> [f32; 2] {
+        let f = self.clip.frames[self.pos];
+        self.pos = (self.pos + 1) % self.clip.frames.len();
+        f
+    }
+}
+
 struct Cricket {
     freq: f32,
     pan: f32,
@@ -294,6 +344,12 @@ pub struct Synth {
     gain: f32,
     pub volume: f32,
     pub muted: bool,
+    /// Recorded sounds; any slot present here replaces its synthesised version.
+    bank: Option<Arc<SampleBank>>,
+    rain_loop: Option<LoopPlayer>,
+    wind_loop: Option<LoopPlayer>,
+    cricket_loop: Option<LoopPlayer>,
+    bird_loop: Option<LoopPlayer>,
 }
 
 impl Synth {
@@ -329,7 +385,56 @@ impl Synth {
             gain: 0.0,
             volume: 0.8,
             muted: false,
+            bank: None,
+            rain_loop: None,
+            wind_loop: None,
+            cricket_loop: None,
+            bird_loop: None,
         }
+    }
+
+    fn pick(&mut self, slot: Slot) -> Option<Arc<Clip>> {
+        let bank = self.bank.clone()?;
+        let clips = bank.get(slot)?;
+        let i = (self.rng.unit() * clips.len() as f32) as usize % clips.len();
+        Some(clips[i].clone())
+    }
+
+    fn start_loop(&mut self, slot: Slot) -> Option<LoopPlayer> {
+        let clip = self.pick(slot)?;
+        // Start somewhere random so every launch doesn't sound identical.
+        let pos = (self.rng.unit() * clip.frames.len() as f32) as usize % clip.frames.len();
+        Some(LoopPlayer { clip, pos })
+    }
+
+    /// Use recorded sounds where available (called once they've been decoded).
+    pub fn set_bank(&mut self, bank: Arc<SampleBank>) {
+        self.bank = Some(bank);
+        self.rain_loop = self.start_loop(Slot::Rain);
+        self.wind_loop = self.start_loop(Slot::Wind);
+        self.cricket_loop = self.start_loop(Slot::Crickets);
+        self.bird_loop = self.start_loop(Slot::Birds);
+    }
+
+    /// A recorded one-shot for `slot` (falling back to `alt`), if any.
+    fn clip_voice(
+        &mut self,
+        slot: Slot,
+        alt: Option<Slot>,
+        gain: f32,
+        rate: f64,
+        delay: f32,
+        outdoor: bool,
+    ) -> Option<Voice> {
+        let clip = self.pick(slot).or_else(|| alt.and_then(|a| self.pick(a)))?;
+        Some(Voice::Clip {
+            clip,
+            pos: 0.0,
+            rate,
+            gain,
+            delay,
+            outdoor,
+        })
     }
 
     pub fn set_ambience(&mut self, a: Ambience) {
@@ -338,6 +443,32 @@ impl Synth {
 
     pub fn trigger(&mut self, sfx: Sfx) {
         if self.voices.len() > 48 {
+            return;
+        }
+        // Recordings first.
+        let vary = 0.94 + self.rng.unit() as f64 * 0.12; // small pitch/speed variation
+        let recorded = match sfx {
+            Sfx::PageTurn => self.clip_voice(Slot::PageTurn, None, 0.85, vary, 0.0, false),
+            Sfx::PageLift => self
+                .clip_voice(Slot::PageLift, None, 0.6, vary, 0.0, false)
+                .or_else(|| self.clip_voice(Slot::PageTurn, None, 0.3, vary * 1.15, 0.0, false)),
+            Sfx::Switch { on: true } => {
+                self.clip_voice(Slot::SwitchOn, Some(Slot::SwitchOff), 0.7, 1.0, 0.0, false)
+            }
+            Sfx::Switch { on: false } => {
+                self.clip_voice(Slot::SwitchOff, Some(Slot::SwitchOn), 0.7, 1.0, 0.0, false)
+            }
+            Sfx::Thunder { delay, loudness } => self.clip_voice(
+                Slot::Thunder,
+                None,
+                0.95 * loudness.clamp(0.1, 1.0),
+                vary,
+                delay,
+                true,
+            ),
+        };
+        if let Some(v) = recorded {
+            self.voices.push(v);
             return;
         }
         let rng = &mut self.rng;
@@ -430,7 +561,11 @@ impl Synth {
 
             // Rain hiss + droplets.
             let rain = self.level.rain;
-            if rain > 0.001 {
+            if let Some(p) = &mut self.rain_loop {
+                let f = p.next();
+                out_l += f[0] * rain * 0.75;
+                out_r += f[1] * rain * 0.75;
+            } else if rain > 0.001 {
                 let n = self.rain_pink.next(self.rng.next());
                 let hiss = self.rain_lp.lp(self.rain_hp.hp(n, 500.0, sr), 6000.0, sr) * rain * 0.32;
                 out_l += hiss;
@@ -453,7 +588,11 @@ impl Synth {
 
             // Wind with gusts.
             let wind = self.level.wind;
-            if wind > 0.001 {
+            if let Some(p) = &mut self.wind_loop {
+                let f = p.next();
+                out_l += f[0] * wind * 0.7;
+                out_r += f[1] * wind * 0.7;
+            } else if wind > 0.001 {
                 self.wind_t += dt;
                 let gust =
                     0.6 + 0.4 * (self.wind_t * 0.23).sin() * (self.wind_t * 0.61 + 1.3).sin();
@@ -466,7 +605,11 @@ impl Synth {
 
             // Crickets.
             let cricket_lvl = self.level.crickets;
-            if cricket_lvl > 0.001 {
+            if let Some(p) = &mut self.cricket_loop {
+                let f = p.next();
+                out_l += f[0] * cricket_lvl * 0.6;
+                out_r += f[1] * cricket_lvl * 0.6;
+            } else if cricket_lvl > 0.001 {
                 for c in &mut self.crickets {
                     if c.pulses == 0 {
                         c.wait -= dt;
@@ -497,7 +640,11 @@ impl Synth {
             }
 
             // Birds.
-            if self.level.birds > 0.02 {
+            if let Some(p) = &mut self.bird_loop {
+                let f = p.next();
+                out_l += f[0] * self.level.birds * 0.6;
+                out_r += f[1] * self.level.birds * 0.6;
+            } else if self.level.birds > 0.02 {
                 self.bird_wait -= dt;
                 if self.bird_wait <= 0.0 {
                     self.bird_wait = self.rng.range(1.0, 5.0) / (0.3 + self.level.birds);
@@ -551,6 +698,43 @@ impl Synth {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+
+    fn bank_with(slot: Slot, frames: usize) -> Arc<SampleBank> {
+        let clip = Arc::new(Clip {
+            frames: vec![[0.5, -0.5]; frames],
+        });
+        let mut clips = HashMap::new();
+        clips.insert(slot, vec![clip]);
+        Arc::new(SampleBank { clips })
+    }
+
+    #[test]
+    fn recordings_replace_synthesis() {
+        let mut s = Synth::new(8000);
+        s.set_bank(bank_with(Slot::PageTurn, 800));
+        s.trigger(Sfx::PageTurn);
+        assert!(matches!(s.voices[0], Voice::Clip { .. }));
+        // Without a recording the synthesised version is used.
+        s.trigger(Sfx::Switch { on: true });
+        assert!(matches!(s.voices[1], Voice::Switch { .. }));
+        let mut buf = vec![0.0; 8000 * 2];
+        s.render(&mut buf, 2);
+        assert!(s.voices.is_empty(), "both one-shots finished");
+    }
+
+    #[test]
+    fn recorded_loops_play_at_the_ambience_level() {
+        let mut s = Synth::new(8000);
+        s.set_bank(bank_with(Slot::Crickets, 100));
+        s.set_ambience(Ambience {
+            crickets: 1.0,
+            ..Default::default()
+        });
+        let mut buf = vec![0.0; 8000 * 2 * 4];
+        s.render(&mut buf, 2);
+        assert!(buf[buf.len() - 2].abs() > 0.05);
+    }
 
     fn rms(buf: &[f32]) -> f32 {
         (buf.iter().map(|s| s * s).sum::<f32>() / buf.len() as f32).sqrt()
