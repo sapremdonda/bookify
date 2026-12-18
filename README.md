@@ -83,6 +83,8 @@ Release builds use the Windows GUI subsystem, so no console window opens. Debug 
 | GPU | wgpu chooses DX12 first, then Vulkan, then GL. It prefers the integrated GPU to save power; set `WGPU_POWER_PREF=high` to use the discrete one. If the window is blank, try `WGPU_BACKEND=vulkan` or `WGPU_BACKEND=dx12`. |
 | Data location | `%APPDATA%\bookify\Bookify\data\library.sqlite3`. Set `BOOKIFY_DATA_DIR` to change it. |
 | Drag and drop | Drop a `.pdf` onto the window to open it. |
+| Logs and crash reports | `%APPDATA%\bookify\Bookify\data\bookify.log` (the previous run is kept as `bookify.old.log`). If Bookify misbehaves, send this file. |
+| Safe mode | `bookify.exe --no-sound` (or `BOOKIFY_NO_SOUND=1`) never opens the audio device. |
 
 ---
 

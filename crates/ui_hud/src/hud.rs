@@ -48,6 +48,8 @@ pub struct UpdateView<'a> {
     /// A verified update is staged; offer a restart.
     pub ready: bool,
     pub has_token: bool,
+    /// The update source can't be reached without an access token.
+    pub needs_token: bool,
     /// Updates are possible for this build (false for developer builds).
     pub enabled: bool,
 }
@@ -820,23 +822,26 @@ impl Hud {
                 actions.push(HudAction::CheckForUpdates);
             }
         });
+        // Only relevant if the update source is private; hidden otherwise.
+        if !(u.needs_token || u.has_token) {
+            return;
+        }
         ui.collapsing(
             if u.has_token {
-                "GitHub token (saved)"
+                "Update access token (saved)"
             } else {
-                "GitHub token (optional)"
+                "Update access token (required)"
             },
             |ui| {
                 ui.weak(
-                    "Only needed if the repository is private: a fine-grained token limited \
-                 to this repository with \"Contents: Read-only\". Stored in Windows \
+                    "A read-only access token for the update source. Stored in Windows \
                  Credential Manager.",
                 );
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(token_input)
                             .password(true)
-                            .hint_text("github_pat_…")
+                            .hint_text("token")
                             .desired_width(220.0),
                     );
                     if ui
@@ -937,6 +942,7 @@ mod tests {
                     status: "ready",
                     ready: true,
                     has_token: true,
+                    needs_token: false,
                     enabled: true,
                 },
                 room: RoomControls::default(),

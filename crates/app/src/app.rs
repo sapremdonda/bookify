@@ -39,6 +39,8 @@ pub struct Options {
     /// Result of installing a staged update at launch, if it failed.
     pub update_error: Option<String>,
     pub check_updates: bool,
+    /// `--no-sound`: never open the audio device.
+    pub sound: bool,
 }
 
 /// State that only exists once the window and GPU are up.
@@ -90,6 +92,7 @@ pub struct App {
     last_frame: Instant,
     loading_pages: usize,
     frame_ms: f32,
+    frames_presented: u64,
     updates: UpdateState,
     audio: audio::Audio,
     page_sounds: crate::sounds::PageSounds,
@@ -124,8 +127,11 @@ impl App {
 
         let room = RoomLayout::new(&BookGeometry::new(0.75, 60, 0.5));
         let (volume, muted) = crate::sounds::load_settings(&library);
-        let audio =
-            audio::Audio::start(volume, muted, Some(crate::paths::data_dir().join("sounds")));
+        let audio = if options.sound {
+            audio::Audio::start(volume, muted, Some(crate::paths::data_dir().join("sounds")))
+        } else {
+            audio::Audio::disabled("sound turned off (--no-sound)")
+        };
         let env = Environment::new(
             crate::room_settings::load(&library),
             crate::room_settings::local_hour(),
@@ -151,6 +157,7 @@ impl App {
             last_frame: Instant::now(),
             loading_pages: 0,
             frame_ms: 0.0,
+            frames_presented: 0,
             updates,
             audio,
             page_sounds: Default::default(),
@@ -651,6 +658,7 @@ impl App {
                 status: &self.updates.status_text,
                 ready: self.updates.ready(),
                 has_token: self.updates.has_token,
+                needs_token: matches!(self.updates.status, updater::UpdateStatus::NeedsToken),
                 enabled: self.updates.enabled(),
             },
             room: crate::room_settings::to_controls(&self.env.settings),
@@ -762,6 +770,10 @@ impl App {
                 .submit(extra.into_iter().chain([encoder.finish()]));
             g.window.pre_present_notify();
             g.gpu.queue.present(frame);
+            self.frames_presented += 1;
+            if self.frames_presented == 1 {
+                log::info!("first frame presented ({}x{})", w, h);
+            }
             for id in std::mem::take(&mut textures.free) {
                 g.egui_renderer.free_texture(&id);
             }
@@ -835,7 +847,13 @@ impl ApplicationHandler<UserEvent> for App {
         } else {
             attrs = attrs.with_inner_size(winit::dpi::LogicalSize::new(1100.0, 700.0));
         }
+        log::info!("creating window");
         let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
+        log::info!(
+            "window created: {:?} at scale {}",
+            window.inner_size(),
+            window.scale_factor()
+        );
 
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(

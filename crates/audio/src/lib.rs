@@ -5,7 +5,8 @@
 //! **synthesised** fallback ([`synth`]). Sound plays on the default output device with
 //! `cpal` (WASAPI on Windows); without a usable device the app keeps running silently.
 //!
-//! The UI thread never blocks on the audio thread: changes are posted to a small shared
+//! Everything audio runs on a dedicated `audio` thread (see [`Audio::start`]). The UI
+//! thread never blocks on it: changes are posted to a small shared
 //! struct that the audio callback picks up with `try_lock` at the start of each buffer.
 
 pub mod samples;
@@ -16,7 +17,8 @@ mod embedded {
 }
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::Mutex;
@@ -35,9 +37,10 @@ struct Control {
 
 pub struct Audio {
     control: Arc<Mutex<Control>>,
-    // Kept alive for as long as sound should play. `cpal::Stream` is not `Send` on every
-    // platform, so `Audio` lives on the UI thread.
-    stream: Option<cpal::Stream>,
+    /// Set by the audio thread once the output device is open.
+    available: Arc<AtomicBool>,
+    /// Dropping this ends the audio thread (and closes the device).
+    _stop: mpsc::Sender<()>,
     last_ambience: Ambience,
     muted: bool,
     volume: f32,
@@ -56,24 +59,44 @@ impl Audio {
             muted: Some(muted),
             ..Default::default()
         }));
-        let summary = Arc::new(Mutex::new(String::from("loading sounds…")));
-        let stream = match open_stream(control.clone()) {
-            Ok((stream, rate)) => {
-                let (control, summary) = (control.clone(), summary.clone());
-                let _ = std::thread::Builder::new()
-                    .name("sound-loader".into())
-                    .spawn(move || load_bank(rate, user_sounds, &control, &summary));
-                Some(stream)
+        let summary = Arc::new(Mutex::new(String::from("starting sound…")));
+        let available = Arc::new(AtomicBool::new(false));
+        let (stop, stopped) = mpsc::channel::<()>();
+
+        // The output device lives on its own thread. On Windows, WASAPI initialises COM
+        // in multithreaded mode on whichever thread opens it; doing that on the UI thread
+        // conflicts with the window's drag-and-drop and the file dialog (which need COM
+        // in single-threaded mode) and can freeze the window. It also means a slow or
+        // misbehaving audio driver can never block the UI.
+        {
+            let (control, summary, available) =
+                (control.clone(), summary.clone(), available.clone());
+            let spawned = std::thread::Builder::new()
+                .name("audio".into())
+                .spawn(move || {
+                    match open_stream(control.clone()) {
+                        Ok((stream, rate)) => {
+                            available.store(true, Ordering::Release);
+                            *summary.lock() = "loading sounds…".into();
+                            load_bank(rate, user_sounds, &control, &summary);
+                            // Keep the stream alive until `Audio` is dropped.
+                            let _ = stopped.recv();
+                            drop(stream);
+                        }
+                        Err(e) => {
+                            log::warn!("sound disabled: {e}");
+                            *summary.lock() = format!("no sound: {e}");
+                        }
+                    }
+                });
+            if let Err(e) = spawned {
+                log::warn!("could not start the audio thread: {e}");
             }
-            Err(e) => {
-                log::warn!("sound disabled: {e}");
-                *summary.lock() = format!("no sound: {e}");
-                None
-            }
-        };
+        }
         Self {
             control,
-            stream,
+            available,
+            _stop: stop,
             last_ambience: Ambience::default(),
             muted,
             volume,
@@ -81,8 +104,22 @@ impl Audio {
         }
     }
 
+    /// No sound at all (e.g. `--no-sound`); the audio device is never opened.
+    pub fn disabled(reason: &str) -> Self {
+        let (stop, _) = mpsc::channel();
+        Self {
+            control: Arc::new(Mutex::new(Control::default())),
+            available: Arc::new(AtomicBool::new(false)),
+            _stop: stop,
+            last_ambience: Ambience::default(),
+            muted: true,
+            volume: 0.0,
+            summary: Arc::new(Mutex::new(reason.to_owned())),
+        }
+    }
+
     pub fn is_available(&self) -> bool {
-        self.stream.is_some()
+        self.available.load(Ordering::Acquire)
     }
 
     /// e.g. "recorded: crickets, thunder · synthesised: wind".
@@ -103,7 +140,7 @@ impl Audio {
     }
 
     pub fn play(&self, sfx: Sfx) {
-        if self.stream.is_some() && !self.muted {
+        if self.is_available() && !self.muted {
             let mut c = self.control.lock();
             if c.sfx.len() < 32 {
                 c.sfx.push(sfx);

@@ -40,11 +40,11 @@ pub const ASSET_NAME: &str = "Bookify-windows-x64.zip";
 pub enum UpdateError {
     #[error("network: {0}")]
     Http(String),
-    #[error("GitHub rejected the token (HTTP {0}); check it has read access to the repository")]
+    #[error("the update server rejected the access token (HTTP {0})")]
     Unauthorized(u16),
     #[error("no release published yet")]
     NoRelease,
-    #[error("GitHub asked us to slow down; checking less often for a while")]
+    #[error("the update server asked us to slow down; checking less often for a while")]
     RateLimited,
     #[error("release {0} has no {ASSET_NAME} asset")]
     NoAsset(String),
@@ -226,6 +226,18 @@ fn run(config: &UpdateConfig, report: &dyn Fn(UpdateStatus)) -> UpdateStatus {
 
     result.unwrap_or_else(|e| {
         log::warn!("update check failed: {e}");
-        UpdateStatus::Failed(e.to_string())
+        UpdateStatus::Failed(user_message(&e))
     })
+}
+
+/// Short, link-free description of an error for the UI (details are only logged).
+fn user_message(e: &UpdateError) -> String {
+    match e {
+        UpdateError::Http(_) => "can't reach the update server".into(),
+        UpdateError::Integrity(_) | UpdateError::Archive(_) | UpdateError::NoAsset(_) => {
+            "the download was incomplete or damaged".into()
+        }
+        UpdateError::Io(_) => "couldn't save the update".into(),
+        other => other.to_string(),
+    }
 }

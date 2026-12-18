@@ -67,16 +67,16 @@ impl UpdateState {
     pub fn set(&mut self, status: UpdateStatus) {
         self.status_text = match &status {
             UpdateStatus::Disabled(why) => format!("Auto-update off: {why}"),
-            UpdateStatus::NeedsToken => {
-                "The repository isn't publicly visible; add a GitHub token below.".into()
-            }
-            UpdateStatus::Checking => "Checking GitHub for updates…".into(),
+            UpdateStatus::NeedsToken => "Updates need an access token (see below).".into(),
+            UpdateStatus::Checking => "Checking for updates…".into(),
             UpdateStatus::UpToDate(_) => "Up to date. Checking every few seconds.".into(),
             UpdateStatus::Downloading(v) => format!("Downloading {v}…"),
             UpdateStatus::Ready(v) => {
                 format!("{v} is ready. Restart to install it (or it installs on next launch).")
             }
-            UpdateStatus::Failed(e) => format!("Update check failed: {e}"),
+            UpdateStatus::Failed(e) => {
+                format!("Couldn't check for updates ({e}). Retrying automatically.")
+            }
         };
         self.status = status;
     }

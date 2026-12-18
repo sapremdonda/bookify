@@ -10,6 +10,7 @@
 
 mod app;
 mod gpu;
+mod logging;
 mod paths;
 mod reader;
 mod room_settings;
@@ -25,23 +26,22 @@ use winit::event_loop::EventLoop;
 use crate::app::{App, Options, UserEvent};
 
 fn main() -> Result<()> {
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn,naga=warn"),
-    )
-    .init();
+    logging::init();
 
     let mut open = None;
     let mut pdfium_dir = None;
     let mut demo = false;
+    let mut no_sound = std::env::var_os("BOOKIFY_NO_SOUND").is_some();
     let mut no_update = updates::disabled_by_user();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--demo" => demo = true,
+            "--no-sound" => no_sound = true,
             "--no-update" => no_update = true,
             "--pdfium-dir" => pdfium_dir = args.next().map(PathBuf::from),
             "-h" | "--help" => {
-                println!("usage: bookify [FILE.pdf] [--pdfium-dir DIR] [--demo] [--no-update]");
+                println!("usage: bookify [FILE.pdf] [--pdfium-dir DIR] [--demo] [--no-update] [--no-sound]");
                 return Ok(());
             }
             _ => open = Some(PathBuf::from(arg)),
@@ -80,6 +80,7 @@ fn main() -> Result<()> {
             ephemeral_library: demo,
             update_error,
             check_updates: !no_update && !demo,
+            sound: !no_sound,
         },
     );
     event_loop.run_app(&mut app)?;
