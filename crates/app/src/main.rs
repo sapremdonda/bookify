@@ -12,6 +12,7 @@ mod app;
 mod gpu;
 mod paths;
 mod reader;
+mod updates;
 
 use std::path::PathBuf;
 
@@ -29,16 +30,34 @@ fn main() -> Result<()> {
     let mut open = None;
     let mut pdfium_dir = None;
     let mut demo = false;
+    let mut no_update = updates::disabled_by_user();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--demo" => demo = true,
+            "--no-update" => no_update = true,
             "--pdfium-dir" => pdfium_dir = args.next().map(PathBuf::from),
             "-h" | "--help" => {
-                println!("usage: bookify [FILE.pdf] [--pdfium-dir DIR] [--demo]");
+                println!("usage: bookify [FILE.pdf] [--pdfium-dir DIR] [--demo] [--no-update]");
                 return Ok(());
             }
             _ => open = Some(PathBuf::from(arg)),
+        }
+    }
+
+    // Install an update downloaded during the previous run. This must happen before
+    // anything loads pdfium.dll, because Windows locks loaded DLLs.
+    let mut update_error = None;
+    updates::launch_exe(); // remember our path before anything replaces the file
+    if !no_update {
+        match updater::apply_staged(&updates::staging_dir(), updates::current_version()) {
+            updater::ApplyOutcome::Applied(v) => {
+                log::info!("installed {v}; relaunching");
+                updates::relaunch()?;
+                return Ok(());
+            }
+            updater::ApplyOutcome::Failed(e) => update_error = Some(e),
+            updater::ApplyOutcome::Nothing => {}
         }
     }
 
@@ -56,6 +75,8 @@ fn main() -> Result<()> {
             open,
             rasterizer,
             ephemeral_library: demo,
+            update_error,
+            check_updates: !no_update && !demo,
         },
     );
     event_loop.run_app(&mut app)?;

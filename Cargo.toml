@@ -6,6 +6,7 @@ members = [
     "crates/render_3d",
     "crates/book_state",
     "crates/ui_hud",
+    "crates/updater",
 ]
 default-members = ["crates/app"]
 
@@ -22,6 +23,7 @@ pdf_loader = { path = "crates/pdf_loader" }
 render_3d  = { path = "crates/render_3d" }
 book_state = { path = "crates/book_state" }
 ui_hud     = { path = "crates/ui_hud" }
+updater    = { path = "crates/updater" }
 
 # --- windowing / GPU (versions pinned to what egui 0.38 is built against) ---
 wgpu       = "30.0.2"
@@ -46,6 +48,18 @@ parking_lot       = "0.12.5"
 # --- math / bytes ---
 glam     = { version = "0.34.3", features = ["bytemuck"] }
 bytemuck = { version = "1.25.2", features = ["derive"] }
+
+# --- self-update ---
+# TLS via rustls + ring (no cmake/NASM needed on Windows) and the OS certificate store.
+ureq         = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "platform-verifier", "gzip"] }
+rustls       = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+keyring-core = "1.1.0"
+windows-native-keyring-store = "1.1.0"
+zip          = { version = "9.10.0", default-features = false, features = ["deflate"] }
+sha2         = "0.11.3"
+self-replace = "1.5.1"
+serde        = { version = "1.0.230", features = ["derive"] }
+serde_json   = "1.0.157"
 
 # --- misc ---
 rfd         = "0.18.0"

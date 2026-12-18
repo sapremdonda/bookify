@@ -38,6 +38,20 @@ impl BookView<'_> {
     }
 }
 
+/// Auto-update state shown in the HUD.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UpdateView<'a> {
+    /// e.g. "v0.1.0-build.12" or "developer build".
+    pub version: &'a str,
+    /// Human-readable status line.
+    pub status: &'a str,
+    /// A verified update is staged; offer a restart.
+    pub ready: bool,
+    pub has_token: bool,
+    /// Updates are possible for this build (false for developer builds).
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct HudModel<'a> {
     pub book: Option<BookView<'a>>,
@@ -47,6 +61,7 @@ pub struct HudModel<'a> {
     pub status: Option<&'a str>,
     /// Small diagnostic line (cache sizes, fps) shown in the help window.
     pub diagnostics: &'a str,
+    pub update: UpdateView<'a>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -61,9 +76,17 @@ pub enum HudAction {
     ResetView,
     Zoom(f32),
     ToggleBookmark,
-    SaveNote { page: u32, text: String },
+    SaveNote {
+        page: u32,
+        text: String,
+    },
     ToggleLighting,
     DismissStatus,
+    /// Relaunch now so the staged update is installed.
+    RestartToUpdate,
+    CheckForUpdates,
+    SaveGithubToken(String),
+    ClearGithubToken,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -87,6 +110,7 @@ pub struct Hud {
     note_page: Option<u32>,
     note_text: String,
     note_dirty: bool,
+    token_input: String,
 }
 
 fn overlay_frame(night: bool) -> Frame {
@@ -164,7 +188,7 @@ impl Hud {
             self.shelf(&ctx, model, &mut actions);
         }
         if self.help_open {
-            self.help(&ctx, model);
+            self.help(&ctx, model, &mut actions);
         }
         actions
     }
@@ -227,7 +251,17 @@ impl Hud {
                         {
                             actions.push(HudAction::Zoom(0.8));
                         }
-                        ui.toggle_value(&mut self.help_open, "❓");
+                        ui.toggle_value(&mut self.help_open, "❓")
+                            .on_hover_text("Controls, version and updates");
+                        if model.update.ready {
+                            ui.separator();
+                            let b = ui
+                                .button(RichText::new("⬆ Restart to update").strong())
+                                .on_hover_text(model.update.status);
+                            if b.clicked() {
+                                actions.push(HudAction::RestartToUpdate);
+                            }
+                        }
                     });
                 });
             });
@@ -539,7 +573,8 @@ impl Hud {
         }
     }
 
-    fn help(&mut self, ctx: &egui::Context, model: &HudModel<'_>) {
+    fn help(&mut self, ctx: &egui::Context, model: &HudModel<'_>, actions: &mut Vec<HudAction>) {
+        let token_input = &mut self.token_input;
         egui::Window::new("Controls")
             .anchor(Align2::LEFT_BOTTOM, Vec2::new(10.0, -70.0))
             .collapsible(false)
@@ -570,11 +605,68 @@ impl Hud {
                             ui.end_row();
                         }
                     });
+                ui.separator();
+                Self::updates_section(ui, &model.update, token_input, actions);
                 if !model.diagnostics.is_empty() {
                     ui.separator();
                     ui.weak(model.diagnostics);
                 }
             });
+    }
+}
+
+impl Hud {
+    fn updates_section(
+        ui: &mut Ui,
+        u: &UpdateView<'_>,
+        token_input: &mut String,
+        actions: &mut Vec<HudAction>,
+    ) {
+        ui.label(RichText::new("Updates").strong());
+        ui.label(format!("Bookify {}", u.version));
+        ui.label(u.status);
+        if !u.enabled {
+            return;
+        }
+        ui.horizontal(|ui| {
+            if u.ready && ui.button("⬆ Restart to update").clicked() {
+                actions.push(HudAction::RestartToUpdate);
+            }
+            if u.has_token && ui.button("Check now").clicked() {
+                actions.push(HudAction::CheckForUpdates);
+            }
+        });
+        ui.collapsing(
+            if u.has_token {
+                "GitHub token (saved)"
+            } else {
+                "GitHub token (required)"
+            },
+            |ui| {
+                ui.weak(
+                    "The repository is private, so updates need a fine-grained GitHub token \
+                 limited to this repository with \"Contents: Read-only\". It is stored in \
+                 Windows Credential Manager.",
+                );
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(token_input)
+                            .password(true)
+                            .hint_text("github_pat_…")
+                            .desired_width(220.0),
+                    );
+                    if ui
+                        .add_enabled(!token_input.trim().is_empty(), egui::Button::new("Save"))
+                        .clicked()
+                    {
+                        actions.push(HudAction::SaveGithubToken(std::mem::take(token_input)));
+                    }
+                    if u.has_token && ui.button("Remove").clicked() {
+                        actions.push(HudAction::ClearGithubToken);
+                    }
+                });
+            },
+        );
     }
 }
 
@@ -610,6 +702,7 @@ mod tests {
             night: false,
             status: None,
             diagnostics: "",
+            update: UpdateView::default(),
         };
         assert!(run(&mut hud, &model).is_empty());
         assert!(hud.shelf_open);
@@ -649,6 +742,13 @@ mod tests {
                 night: true,
                 status: Some("hi"),
                 diagnostics: "x",
+                update: UpdateView {
+                    version: "v0.1.0-build.1",
+                    status: "ready",
+                    ready: true,
+                    has_token: true,
+                    enabled: true,
+                },
             };
             run(&mut hud, &model);
         }

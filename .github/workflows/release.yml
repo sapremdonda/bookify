@@ -36,6 +36,9 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Build release and package
+        env:
+          # Baked into the exe; the in-app updater compares it with release tags.
+          BOOKIFY_BUILD: ${{ github.run_number }}
         run: scripts\package-windows.ps1
 
       - name: Publish release

@@ -43,6 +43,24 @@ powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 
 Every push to `main` triggers `.github/workflows/release.yml`. It runs the tests and clippy on a Windows runner, builds the release, and publishes a GitHub release named `v<version>-build.<N>` with **Bookify-windows-x64.zip** (`bookify.exe` + `pdfium.dll`). Builds are Windows x64 only.
 
+### Automatic updates
+
+On every launch Bookify checks the repository's latest GitHub release. If it is newer than the running build, the update downloads in the background and is checked against GitHub's SHA-256 digest. The top bar then shows **⬆ Restart to update**. If you don't restart, the update installs on the next launch, before PDFium is loaded: `bookify.exe` and `pdfium.dll` are replaced next to the running exe and the app restarts itself.
+
+**One-time setup on each PC (the repository is private):**
+
+1. On GitHub, go to **Settings → Developer settings → Fine-grained personal access tokens → Generate new token**.
+2. Under *Repository access*, choose **Only select repositories → sapremdonda/bookify**. Under *Permissions → Repository permissions*, set **Contents: Read-only**. Nothing else is needed.
+3. In Bookify, open **❓ → Updates → GitHub token**, paste the token and click **Save**. It is stored in Windows Credential Manager (entry `bookify / github-token`), not in a file.
+
+Details:
+
+* Versions are the release tags `v<version>-build.<N>`. CI bakes `BOOKIFY_BUILD=<N>` into the exe.
+* Local `cargo build`s have no build number and never update themselves.
+* `--no-update` or `BOOKIFY_NO_UPDATE=1` turns updates off. `BOOKIFY_GITHUB_TOKEN` overrides the stored token.
+* Updates are staged in `%APPDATA%\bookify\Bookify\data\updates`.
+* The install folder must be writable, so use the portable zip somewhere like `%LOCALAPPDATA%\Programs\Bookify` rather than `Program Files`.
+
 Release builds use the Windows GUI subsystem, so no console window opens. Debug builds keep the console, which shows log output (set `RUST_LOG=debug` for more).
 
 ### Windows build and dependency notes
@@ -87,6 +105,7 @@ bookify/
     │     spread.rs          page ↔ spread mapping (page 0 on the right, covers)
     │     library.rs         SQLite: books/shelf, progress, bookmarks, notes, migrations
     ├── ui_hud/       egui overlay (no app deps): nav bar, page jump, TOC, bookmarks, notes, shelf
+    ├── updater/      self-update from private GitHub releases: check, download, verify, stage, apply
     └── app/          binary `bookify`: winit loop, wgpu surface, egui glue, input, wiring
 ```
 
@@ -143,6 +162,15 @@ parking_lot       = "0.12.5"
 glam              = { version = "0.34.3", features = ["bytemuck"] }
 bytemuck          = { version = "1.25.2", features = ["derive"] }
 rfd               = "0.18.0"
+ureq              = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "platform-verifier", "gzip"] }
+rustls            = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+zip               = { version = "9.10.0", default-features = false, features = ["deflate"] }
+sha2              = "0.11.3"
+self-replace      = "1.5.1"
+serde             = { version = "1.0.230", features = ["derive"] }
+serde_json        = "1.0.157"
+keyring-core      = "1.1.0"                 # Windows only, with:
+windows-native-keyring-store = "1.1.0"
 directories       = "6.0.0"
 anyhow            = "1.0.105"
 thiserror         = "2.0.21"
@@ -190,7 +218,7 @@ The schema is versioned with `PRAGMA user_version` (append to `MIGRATIONS` in `l
 ## Development
 
 ```bash
-cargo test --workspace                 # 34 unit tests: spreads, SQLite, cache, mips, engine, curl, turn FSM, camera, HUD
+cargo test --workspace                 # 39 unit tests: spreads, SQLite, cache, mips, engine, curl, turn FSM, camera, HUD, updater
 cargo clippy --workspace --all-targets
 
 # PDF pipeline without a GPU: prints metadata + outline, writes page.ppm

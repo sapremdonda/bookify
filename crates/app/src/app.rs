@@ -8,7 +8,7 @@ use book_state::Library;
 use glam::Vec2;
 use pdf_loader::{EngineConfig, PdfEngine, PdfEvent, RasterizerFactory};
 use render_3d::{BookRenderer, BookScene, Camera, LightingMode, LightingState, TurnDir};
-use ui_hud::{BookView, Hud, HudAction, HudModel, RecentEntry};
+use ui_hud::{BookView, Hud, HudAction, HudModel, RecentEntry, UpdateView};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
@@ -17,12 +17,15 @@ use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::gpu::{Frame, Gpu};
 use crate::reader::Reader;
+use crate::updates::UpdateState;
 
 /// Events posted to the winit loop from other threads.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum UserEvent {
     /// The PDF engine has results waiting in its channel.
     PdfWake,
+    /// Progress from the background update check.
+    Update(updater::UpdateStatus),
 }
 
 pub struct Options {
@@ -30,6 +33,9 @@ pub struct Options {
     pub rasterizer: RasterizerFactory,
     /// Keep the library in memory (used by `--demo` so fake books don't hit the shelf).
     pub ephemeral_library: bool,
+    /// Result of installing a staged update at launch, if it failed.
+    pub update_error: Option<String>,
+    pub check_updates: bool,
 }
 
 /// State that only exists once the window and GPU are up.
@@ -78,10 +84,18 @@ pub struct App {
     last_frame: Instant,
     loading_pages: usize,
     frame_ms: f32,
+    updates: UpdateState,
+    exit_requested: bool,
 }
 
 impl App {
     pub fn new(proxy: EventLoopProxy<UserEvent>, options: Options) -> Self {
+        let mut updates = UpdateState::new(proxy.clone(), updater::UpdateStatus::Checking);
+        match &options.update_error {
+            Some(e) => updates.set(updater::UpdateStatus::Failed(e.clone())),
+            None if options.check_updates => updates.check(),
+            None => updates.set(updater::UpdateStatus::Disabled("turned off".into())),
+        }
         let engine = PdfEngine::start(options.rasterizer, EngineConfig::default(), move || {
             let _ = proxy.send_event(UserEvent::PdfWake);
         });
@@ -116,6 +130,8 @@ impl App {
             last_frame: Instant::now(),
             loading_pages: 0,
             frame_ms: 0.0,
+            updates,
+            exit_requested: false,
         };
         app.refresh_recent();
         if let Some(path) = options.open {
@@ -288,6 +304,24 @@ impl App {
             }
             HudAction::ToggleLighting => self.lighting.set_mode(self.lighting.mode().toggled()),
             HudAction::DismissStatus => self.status = None,
+            HudAction::RestartToUpdate => {
+                self.save_progress();
+                match crate::updates::relaunch() {
+                    Ok(()) => self.exit_requested = true,
+                    Err(e) => self.set_status(format!("Could not restart: {e}")),
+                }
+            }
+            HudAction::CheckForUpdates => self.updates.check(),
+            HudAction::SaveGithubToken(t) => {
+                if let Err(e) = self.updates.save_token(&t) {
+                    self.set_status(format!("Could not save the token: {e}"));
+                }
+            }
+            HudAction::ClearGithubToken => {
+                if let Err(e) = self.updates.clear_token() {
+                    self.set_status(format!("Could not remove the token: {e}"));
+                }
+            }
         }
     }
 
@@ -539,6 +573,13 @@ impl App {
             night: self.lighting.mode() == LightingMode::Night,
             status: self.status.as_ref().map(|(s, _)| s.as_str()),
             diagnostics: &diagnostics,
+            update: UpdateView {
+                version: &self.updates.version_label,
+                status: &self.updates.status_text,
+                ready: self.updates.ready(),
+                has_token: self.updates.has_token,
+                enabled: self.updates.enabled(),
+            },
         };
         let hud = &mut self.hud;
         let mut actions = Vec::new();
@@ -769,6 +810,13 @@ impl ApplicationHandler<UserEvent> for App {
                     g.window.request_redraw();
                 }
             }
+            UserEvent::Update(status) => {
+                log::info!("update: {status:?}");
+                self.updates.set(status);
+                if let Some(g) = &self.gfx {
+                    g.window.request_redraw();
+                }
+            }
         }
     }
 
@@ -832,6 +880,10 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.exit_requested {
+            event_loop.exit();
+            return;
+        }
         // Sleep until the next input / PDF result; animations re-request redraws themselves.
         event_loop.set_control_flow(ControlFlow::Wait);
     }

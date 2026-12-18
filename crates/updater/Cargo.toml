@@ -1,0 +1,23 @@
+[package]
+name = "updater"
+description = "Self-update from GitHub releases: check, download, verify, stage, apply on next launch."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ureq.workspace = true
+zip.workspace = true
+sha2.workspace = true
+self-replace.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+log.workspace = true
+rustls.workspace = true
+
+# The GitHub token lives in Windows Credential Manager.
+[target.'cfg(windows)'.dependencies]
+keyring-core.workspace = true
+windows-native-keyring-store.workspace = true
