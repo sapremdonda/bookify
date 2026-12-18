@@ -1,0 +1,716 @@
+//! wgpu pipeline + per-frame drawing of the book scene.
+
+use std::f32::consts::PI;
+
+use bytemuck::{Pod, Zeroable};
+use glam::Vec4;
+use pdf_loader::PageImage;
+use wgpu::util::DeviceExt;
+
+use crate::camera::Camera;
+use crate::geometry::{
+    build_block_walls, build_cover, build_desk, build_page_surface, build_turning_page,
+    BookGeometry, CurlParams, Footprint, Mesh, Side, Vertex,
+};
+use crate::lighting::LightingParams;
+use crate::texture_cache::{TextureCache, PAGE_FORMAT};
+
+pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+/// What should appear on a page surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageSlot {
+    /// A PDF page (shows plain paper until its texture arrives).
+    Page(u32),
+    /// Blank paper.
+    Blank,
+    /// Inside of the cover (coloured endpaper).
+    Endpaper,
+}
+
+impl PageSlot {
+    pub fn from_page(page: Option<u32>) -> Self {
+        page.map_or(PageSlot::Endpaper, PageSlot::Page)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TurningSheet {
+    pub front: PageSlot,
+    pub back: PageSlot,
+    pub curl: CurlParams,
+}
+
+/// Everything the renderer needs for one frame.
+pub struct BookScene<'a> {
+    pub camera: &'a Camera,
+    pub lighting: &'a LightingParams,
+    pub geometry: BookGeometry,
+    pub left: PageSlot,
+    pub right: PageSlot,
+    pub turning: Option<TurningSheet>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Globals {
+    view_proj: [[f32; 4]; 4],
+    camera_pos: [f32; 4],
+    light_dir: [f32; 4],
+    light_color: [f32; 4],
+    ambient: [f32; 4],
+    paper_tint: [f32; 4],
+    lamp: [f32; 4],
+    lamp_color: [f32; 4],
+    shadow_rows: [f32; 4],
+    shadow_params: [f32; 4],
+    book_extent: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ObjectUniform {
+    color: [f32; 4],
+    params: [f32; 4],
+}
+
+const MAT_PAPER: f32 = 0.0;
+const MAT_COVER: f32 = 1.0;
+const MAT_EDGES: f32 = 2.0;
+const MAT_DESK: f32 = 3.0;
+
+/// A vertex/index buffer pair that grows on demand and is rewritten when geometry changes.
+struct DynamicMesh {
+    label: &'static str,
+    vbuf: wgpu::Buffer,
+    ibuf: wgpu::Buffer,
+    v_cap: usize,
+    i_cap: usize,
+    index_count: u32,
+}
+
+impl DynamicMesh {
+    fn new(device: &wgpu::Device, label: &'static str) -> Self {
+        let (v_cap, i_cap) = (64, 96);
+        Self {
+            label,
+            vbuf: Self::buffer(
+                device,
+                label,
+                v_cap * size_of::<Vertex>(),
+                wgpu::BufferUsages::VERTEX,
+            ),
+            ibuf: Self::buffer(device, label, i_cap * 4, wgpu::BufferUsages::INDEX),
+            v_cap,
+            i_cap,
+            index_count: 0,
+        }
+    }
+
+    fn buffer(
+        device: &wgpu::Device,
+        label: &str,
+        size: usize,
+        usage: wgpu::BufferUsages,
+    ) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: size as u64,
+            usage: usage | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mesh: &Mesh) {
+        if mesh.vertices.len() > self.v_cap {
+            self.v_cap = mesh.vertices.len().next_power_of_two();
+            self.vbuf = Self::buffer(
+                device,
+                self.label,
+                self.v_cap * size_of::<Vertex>(),
+                wgpu::BufferUsages::VERTEX,
+            );
+        }
+        if mesh.indices.len() > self.i_cap {
+            self.i_cap = mesh.indices.len().next_power_of_two();
+            self.ibuf = Self::buffer(
+                device,
+                self.label,
+                self.i_cap * 4,
+                wgpu::BufferUsages::INDEX,
+            );
+        }
+        queue.write_buffer(&self.vbuf, 0, bytemuck::cast_slice(&mesh.vertices));
+        queue.write_buffer(&self.ibuf, 0, bytemuck::cast_slice(&mesh.indices));
+        self.index_count = mesh.indices.len() as u32;
+    }
+
+    fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
+        if self.index_count == 0 {
+            return;
+        }
+        pass.set_vertex_buffer(0, self.vbuf.slice(..));
+        pass.set_index_buffer(self.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..self.index_count, 0, 0..1);
+    }
+}
+
+struct DrawObject {
+    buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+}
+
+impl DrawObject {
+    fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, label: &str) -> Self {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: size_of::<ObjectUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            }],
+        });
+        Self { buffer, bind_group }
+    }
+
+    fn set(&self, queue: &wgpu::Queue, color: glam::Vec3, params: Vec4) {
+        let u = ObjectUniform {
+            color: color.extend(1.0).into(),
+            params: params.into(),
+        };
+        queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&u));
+    }
+}
+
+struct Targets {
+    depth: wgpu::TextureView,
+    msaa: Option<wgpu::TextureView>,
+    size: (u32, u32),
+}
+
+pub struct BookRenderer {
+    pipeline: wgpu::RenderPipeline,
+    globals_buf: wgpu::Buffer,
+    globals_bg: wgpu::BindGroup,
+    textures: TextureCache,
+    blank_bg: wgpu::BindGroup,
+    endpaper_bg: wgpu::BindGroup,
+
+    obj_desk: DrawObject,
+    obj_cover: DrawObject,
+    obj_edges: DrawObject,
+    obj_left: DrawObject,
+    obj_right: DrawObject,
+    obj_turning: DrawObject,
+
+    mesh_desk: DynamicMesh,
+    mesh_cover: DynamicMesh,
+    mesh_walls: DynamicMesh,
+    mesh_left: DynamicMesh,
+    mesh_right: DynamicMesh,
+    mesh_turning: DynamicMesh,
+    turning_visible: bool,
+
+    static_geometry: Option<BookGeometry>,
+    scratch: Mesh,
+    surface_format: wgpu::TextureFormat,
+    sample_count: u32,
+    targets: Option<Targets>,
+}
+
+fn solid_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    rgba: [u8; 4],
+    label: &str,
+) -> wgpu::BindGroup {
+    let texture = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: PAGE_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        &rgba,
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(&view),
+        }],
+    })
+}
+
+impl BookRenderer {
+    /// `sample_count` is the MSAA level (1 or 4 are universally supported).
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        surface_format: wgpu::TextureFormat,
+        sample_count: u32,
+        texture_budget_bytes: usize,
+    ) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("book.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/book.wgsl").into()),
+        });
+
+        let uniform_entry = |binding, visibility| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("globals"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let object_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("object"),
+            entries: &[uniform_entry(0, wgpu::ShaderStages::FRAGMENT)],
+        });
+        let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("page texture"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("book"),
+            bind_group_layouts: &[
+                Some(&globals_layout),
+                Some(&object_layout),
+                Some(&texture_layout),
+                Some(&texture_layout),
+            ],
+            immediate_size: 0,
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("book"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: size_of::<Vertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                // Pages are two-sided; the shader picks front/back texture via `front_facing`.
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: sample_count, ..Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("page sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            // Pages are seen at grazing angles mid-turn; anisotropic filtering keeps text crisp.
+            anisotropy_clamp: 16,
+            ..Default::default()
+        });
+        let globals_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("globals"),
+            contents: bytemuck::bytes_of(&Globals::zeroed()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let globals_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("globals"),
+            layout: &globals_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: globals_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+
+        let blank_bg = solid_texture(
+            device,
+            queue,
+            &texture_layout,
+            [255, 255, 255, 255],
+            "blank paper",
+        );
+        let endpaper_bg = solid_texture(
+            device,
+            queue,
+            &texture_layout,
+            [120, 128, 112, 255],
+            "endpaper",
+        );
+
+        let obj = |label| DrawObject::new(device, &object_layout, label);
+        let mesh = |label| DynamicMesh::new(device, label);
+        Self {
+            pipeline,
+            globals_buf,
+            globals_bg,
+            textures: TextureCache::new(texture_layout, texture_budget_bytes),
+            blank_bg,
+            endpaper_bg,
+            obj_desk: obj("desk"),
+            obj_cover: obj("cover"),
+            obj_edges: obj("edges"),
+            obj_left: obj("left page"),
+            obj_right: obj("right page"),
+            obj_turning: obj("turning page"),
+            mesh_desk: mesh("desk"),
+            mesh_cover: mesh("cover"),
+            mesh_walls: mesh("walls"),
+            mesh_left: mesh("left page"),
+            mesh_right: mesh("right page"),
+            mesh_turning: mesh("turning page"),
+            turning_visible: false,
+            static_geometry: None,
+            scratch: Mesh::default(),
+            surface_format,
+            sample_count,
+            targets: None,
+        }
+    }
+
+    pub fn textures(&self) -> &TextureCache {
+        &self.textures
+    }
+
+    pub fn upload_page(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        img: &PageImage,
+    ) -> bool {
+        self.textures.upload(device, queue, img)
+    }
+
+    /// Drop all page textures (call when another book is opened).
+    pub fn clear_pages(&mut self) {
+        self.textures.clear();
+    }
+
+    fn ensure_targets(&mut self, device: &wgpu::Device, size: (u32, u32)) {
+        if self.targets.as_ref().is_some_and(|t| t.size == size) {
+            return;
+        }
+        let tex = |label, format, samples| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: size.0,
+                        height: size.1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: samples,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                })
+                .create_view(&wgpu::TextureViewDescriptor::default())
+        };
+        self.targets = Some(Targets {
+            depth: tex("depth", DEPTH_FORMAT, self.sample_count),
+            msaa: (self.sample_count > 1)
+                .then(|| tex("msaa color", self.surface_format, self.sample_count)),
+            size,
+        });
+    }
+
+    fn rebuild_static(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, geom: &BookGeometry) {
+        if self.static_geometry.as_ref() == Some(geom) {
+            return;
+        }
+        let m = &mut self.scratch;
+        build_desk(geom, m);
+        self.mesh_desk.upload(device, queue, m);
+        build_cover(geom, m);
+        self.mesh_cover.upload(device, queue, m);
+        build_block_walls(geom, m);
+        self.mesh_walls.upload(device, queue, m);
+        build_page_surface(geom, Side::Left, m);
+        self.mesh_left.upload(device, queue, m);
+        build_page_surface(geom, Side::Right, m);
+        self.mesh_right.upload(device, queue, m);
+        self.static_geometry = Some(*geom);
+    }
+
+    fn write_globals(
+        &self,
+        queue: &wgpu::Queue,
+        scene: &BookScene<'_>,
+        footprint: Option<(Footprint, f32)>,
+    ) {
+        let l = scene.lighting;
+        let g = &scene.geometry;
+        let eye = scene.camera.eye();
+        let (shadow_rows, shadow_params) = match footprint {
+            Some((fp, theta)) => {
+                // No shadow when the sheet is flat on either side; strongest mid-turn.
+                let strength =
+                    0.5 * smoothstep(0.0, 0.25, theta) * smoothstep(0.0, 0.25, PI - theta);
+                let softness = 0.03 + 0.25 * fp.max_height;
+                // Offset the footprint away from the light a little.
+                let shift = -l.light_dir.x / l.light_dir.z.max(0.2) * fp.max_height * 0.35;
+                let r = fp.rows;
+                (
+                    [r[0] + shift, r[1] + shift, r[2] + shift, r[3] + shift],
+                    [strength, softness, g.page_h, g.page_w],
+                )
+            }
+            None => ([0.0; 4], [0.0, 0.1, g.page_h, g.page_w]),
+        };
+        let ext = g.cover_half_extents();
+        let globals = Globals {
+            view_proj: scene.camera.view_proj().to_cols_array_2d(),
+            camera_pos: eye.extend(1.0).into(),
+            light_dir: l.light_dir.extend(l.light_intensity).into(),
+            light_color: l.light_color.extend(l.specular).into(),
+            ambient: l.ambient.extend(l.gutter_ao).into(),
+            paper_tint: l.paper_tint.extend(l.contrast).into(),
+            lamp: l.lamp.into(),
+            lamp_color: l.lamp_color.extend(l.lamp_range).into(),
+            shadow_rows,
+            shadow_params,
+            book_extent: [ext.x, ext.y, g.cover_thickness, 0.0],
+        };
+        queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
+    }
+
+    /// Update buffers and record the 3D pass into `encoder`, rendering to `target`
+    /// (the swap-chain view). The pass clears the target; draw UI afterwards.
+    pub fn render(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        target_size: (u32, u32),
+        scene: &BookScene<'_>,
+    ) {
+        self.ensure_targets(device, target_size);
+        self.rebuild_static(device, queue, &scene.geometry);
+
+        let footprint = scene.turning.map(|t| {
+            let fp = build_turning_page(&scene.geometry, &t.curl, &mut self.scratch);
+            self.mesh_turning.upload(device, queue, &self.scratch);
+            (fp, t.curl.theta)
+        });
+        self.turning_visible = footprint.is_some();
+        self.write_globals(queue, scene, footprint);
+
+        let l = scene.lighting;
+        let paper = Vec4::new(MAT_PAPER, 1.0, 0.97, 0.0);
+        self.obj_desk
+            .set(queue, l.desk_color, Vec4::new(MAT_DESK, 0.0, 1.0, 0.0));
+        self.obj_cover
+            .set(queue, l.cover_color, Vec4::new(MAT_COVER, 0.0, 1.0, 0.0));
+        self.obj_edges.set(
+            queue,
+            glam::Vec3::new(0.93, 0.9, 0.83),
+            Vec4::new(MAT_EDGES, 0.0, 1.0, 0.0),
+        );
+        self.obj_left.set(queue, glam::Vec3::ONE, paper);
+        self.obj_right.set(queue, glam::Vec3::ONE, paper);
+        self.obj_turning
+            .set(queue, glam::Vec3::ONE, Vec4::new(MAT_PAPER, 0.0, 0.97, 0.0));
+
+        // Touch every texture we are about to bind so the LRU keeps them resident.
+        let slots = [
+            Some(scene.left),
+            Some(scene.right),
+            scene.turning.map(|t| t.front),
+            scene.turning.map(|t| t.back),
+        ];
+        for slot in slots.into_iter().flatten() {
+            if let PageSlot::Page(p) = slot {
+                self.textures.get(p);
+            }
+        }
+
+        let targets = self.targets.as_ref().expect("targets");
+        let bg = l.background;
+        let (view, resolve) = match &targets.msaa {
+            Some(msaa) => (msaa, Some(target)),
+            None => (target, None),
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("book"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: resolve,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: bg.x as f64,
+                        g: bg.y as f64,
+                        b: bg.z as f64,
+                        a: 1.0,
+                    }),
+                    // The MSAA buffer is only needed until it is resolved.
+                    store: if resolve.is_some() {
+                        wgpu::StoreOp::Discard
+                    } else {
+                        wgpu::StoreOp::Store
+                    },
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &targets.depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.globals_bg, &[]);
+
+        let tex = |slot: PageSlot| -> &wgpu::BindGroup {
+            match slot {
+                PageSlot::Page(p) => self.textures_peek(p).unwrap_or(&self.blank_bg),
+                PageSlot::Blank => &self.blank_bg,
+                PageSlot::Endpaper => &self.endpaper_bg,
+            }
+        };
+
+        let draws: [(
+            &DrawObject,
+            &DynamicMesh,
+            &wgpu::BindGroup,
+            &wgpu::BindGroup,
+        ); 5] = [
+            (
+                &self.obj_desk,
+                &self.mesh_desk,
+                &self.blank_bg,
+                &self.blank_bg,
+            ),
+            (
+                &self.obj_cover,
+                &self.mesh_cover,
+                &self.blank_bg,
+                &self.blank_bg,
+            ),
+            (
+                &self.obj_edges,
+                &self.mesh_walls,
+                &self.blank_bg,
+                &self.blank_bg,
+            ),
+            (
+                &self.obj_left,
+                &self.mesh_left,
+                tex(scene.left),
+                tex(scene.left),
+            ),
+            (
+                &self.obj_right,
+                &self.mesh_right,
+                tex(scene.right),
+                tex(scene.right),
+            ),
+        ];
+        for (obj, mesh, front, back) in draws {
+            pass.set_bind_group(1, &obj.bind_group, &[]);
+            pass.set_bind_group(2, front, &[]);
+            pass.set_bind_group(3, back, &[]);
+            mesh.draw(&mut pass);
+        }
+        if let (true, Some(t)) = (self.turning_visible, scene.turning) {
+            pass.set_bind_group(1, &self.obj_turning.bind_group, &[]);
+            pass.set_bind_group(2, tex(t.front), &[]);
+            pass.set_bind_group(3, tex(t.back), &[]);
+            self.mesh_turning.draw(&mut pass);
+        }
+    }
+
+    fn textures_peek(&self, page: u32) -> Option<&wgpu::BindGroup> {
+        self.textures.peek(page)
+    }
+}
+
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}

@@ -1,0 +1,12 @@
+[package]
+name = "book_state"
+description = "Reading state: spread/page navigation model and local SQLite persistence (books, progress, bookmarks, notes)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+rusqlite.workspace = true
+thiserror.workspace = true
+log.workspace = true

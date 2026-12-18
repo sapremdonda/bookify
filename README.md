@@ -1,2 +1,215 @@
-# bookify
-A realistic book application which turns PDFs into books and lets you save your reading progress and much more! Built natively with Rust
+# Bookify
+
+Bookify is a local-first desktop reader for Windows that opens PDFs as a 3D book. Pages bend and turn as you drag them, click them, scroll or press the arrow keys. It is written in Rust (wgpu, winit, egui, PDFium and SQLite) and runs fully offline. Reading progress, bookmarks and per-page notes are stored in a SQLite file on your machine.
+
+![Reading view with the contents sidebar](docs/img/reader.jpg)
+
+| Dragging a page corner | Night reading light |
+|---|---|
+| ![page turn](docs/img/page-turn.jpg) | ![night](docs/img/night.jpg) |
+
+Curl stages from the offscreen renderer (`cargo run -p render_3d --example snapshot`): corner lift, mid-drag, upright, landing.
+
+![curl stages](docs/img/curl-stages.jpg)
+
+> These screenshots come from real runs: PDFium rendering a generated 40-page PDF, drawn by wgpu on a software Vulkan driver.
+
+---
+
+## Quick start (Windows 10/11, x64)
+
+```powershell
+# 1. Rust toolchain (MSVC). Also install "Visual Studio 2022 Build Tools" with the
+#    "Desktop development with C++" workload (MSVC linker + Windows SDK + C compiler,
+#    which is needed to compile the bundled SQLite).
+winget install Rustlang.Rustup
+rustup default stable-x86_64-pc-windows-msvc
+
+# 2. PDFium runtime (pdfium.dll → vendor\pdfium\bin)
+powershell -ExecutionPolicy Bypass -File scripts\fetch-pdfium.ps1
+
+# 3. Run
+cargo run --release -- "C:\path\to\book.pdf"
+cargo run --release -- --demo          # procedural book, no PDFium needed
+```
+
+`cargo run` finds `vendor\pdfium\bin\pdfium.dll` because `.cargo/config.toml` sets `BOOKIFY_PDFIUM_DIR`. To make a portable folder (`dist\Bookify\bookify.exe` + `pdfium.dll`), run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
+```
+
+Release builds use the Windows GUI subsystem, so no console window opens. Debug builds keep the console, which shows log output (set `RUST_LOG=debug` for more).
+
+### Windows build and dependency notes
+
+| Item | Details |
+|---|---|
+| Toolchain | `stable-x86_64-pc-windows-msvc`. Tested with rustc 1.97; the workspace declares an MSRV of 1.85 (edition 2021) but has not been built with that version. `rust-toolchain.toml` pins `stable` and adds clippy and rustfmt. |
+| C/C++ build tools | VS 2022 Build Tools, "Desktop development with C++" workload. `rusqlite` with the `bundled` feature compiles SQLite from C source through the `cc` crate, so no system SQLite is needed. |
+| PDFium | Loaded dynamically at runtime through `pdfium-render`, so the build does not need the DLL. Get `pdfium-win-x64.tgz` from [bblanchon/pdfium-binaries](https://github.com/bblanchon/pdfium-binaries/releases); the fetch script does this. Tested against Chromium build **8206** (`pdfium_latest` in pdfium-render 0.9.7 targets the 8179 API, and newer DLLs stay ABI compatible). |
+| Where `pdfium.dll` is found | In this order: `--pdfium-dir DIR`, then `%BOOKIFY_PDFIUM_DIR%`, then the folder containing `bookify.exe`, then the current directory, then `PATH`. Each directory is also searched in its `bin\` and `lib\` sub-folders. |
+| Static linking (optional) | This is a TODO in `pdfium_backend.rs`. It means enabling pdfium-render's `static` feature and linking a PDFium you build yourself (pdfium-binaries ships only DLLs for Windows). |
+| MuPDF instead of PDFium | Implement the `pdf_loader::Rasterizer` trait over the `mupdf` crate. That crate needs LLVM/clang for bindgen and is **AGPL**, which affects how you can distribute the app. PDFium is BSD/Apache. |
+| GPU | wgpu chooses DX12 first, then Vulkan, then GL. It prefers the integrated GPU to save power; set `WGPU_POWER_PREF=high` to use the discrete one. If the window is blank, try `WGPU_BACKEND=vulkan` or `WGPU_BACKEND=dx12`. |
+| Data location | `%APPDATA%\bookify\Bookify\data\library.sqlite3`. Set `BOOKIFY_DATA_DIR` to change it. |
+| Drag and drop | Drop a `.pdf` onto the window to open it. |
+
+---
+
+## Cargo workspace
+
+```
+bookify/
+├── Cargo.toml              workspace + pinned [workspace.dependencies]
+├── .cargo/config.toml      BOOKIFY_PDFIUM_DIR=vendor/pdfium for cargo run/test
+├── scripts/                fetch-pdfium.ps1 / .sh, package-windows.ps1
+└── crates/
+    ├── pdf_loader/   PDF → RGBA bitmaps
+    │     pdfium_backend.rs  PDFium via pdfium-render (dynamic DLL, outline/TOC, metadata)
+    │     demo_backend.rs    procedural pages (--demo, tests)
+    │     engine.rs          raster thread, priority queue that drops stale requests, events
+    │     mips.rs            rayon-parallel, linear-light mip chain
+    │     cache.rs           byte-budget LRU of rendered pages (RAM)
+    ├── render_3d/    wgpu renderer
+    │     geometry.rs        page stacks + gutter dip, cover, desk, page-curl deformation
+    │     page_turn.rs       drag / flick / click / key turn state machine (+ flip queue)
+    │     camera.rs          smoothed pan, cursor-anchored zoom, picking on the book plane
+    │     lighting.rs        warm paper / night presets with animated transition
+    │     texture_cache.rs   GPU page textures (with mipmaps), VRAM-budget LRU
+    │     renderer.rs        pipeline, MSAA, per-frame buffers & draws
+    │     shaders/book.wgsl  paper, cloth, page-edge, desk materials; crease AO; turn shadow
+    ├── book_state/   reading state
+    │     spread.rs          page ↔ spread mapping (page 0 on the right, covers)
+    │     library.rs         SQLite: books/shelf, progress, bookmarks, notes, migrations
+    ├── ui_hud/       egui overlay (no app deps): nav bar, page jump, TOC, bookmarks, notes, shelf
+    └── app/          binary `bookify`: winit loop, wgpu surface, egui glue, input, wiring
+```
+
+### Data flow
+
+```
+ winit input ──▶ app ──▶ PageTurner / Camera ──▶ BookScene ──▶ BookRenderer (wgpu) ──▶ swap-chain
+                  │                                                   ▲
+                  │ request(page, tier, priority)                     │ upload (all mips)
+                  ▼                                                   │
+            PdfEngine ── raster thread (PDFium) ──▶ rayon: mips ──▶ PageCache (RAM LRU) ──▶ PdfEvent::PageReady
+                  │
+ HUD actions ──▶ app ──▶ book_state::Library (SQLite) ◀── progress on every settled turn / exit
+```
+
+* **Rendering pages in the background.** PDFium serialises every call behind a global lock, so a pool of PDFium threads would only wait on each other. Instead, one raster thread renders pages back to back and hands the expensive post-processing (building the mip chain) to rayon. `PdfEngine::request` replaces the whole queue each time it is called, so prefetch work for spreads you have already flipped past is dropped. Requests that are already in the RAM cache are answered immediately.
+* **Resolution tiers.** Pages are rendered at fixed heights of 768, 1280, 1792, 2560, 3584 and 4608 px. The app picks the tier from how many pixels tall a page currently appears on screen (`Camera::page_height_px`), so zooming in triggers a sharper re-render. If a page has no texture yet, a 768 px version is requested first and the sharp one right after it.
+* **Prefetch priorities.** Visible pages come first, then both faces of the sheet being turned, then the spread queued flips will land on. After that it reads ahead three spreads forward and one back at a lower resolution.
+
+### How the page curl works (`render_3d/src/geometry.rs`)
+
+Each row of the turning sheet is bent by integrating a tangent-angle field along its arc length:
+
+```
+φ(s, v) = clamp(θ + dir · κ(v) · (s/W)^1.7, 0, π)       P(s) = ∫ (cos φ, sin φ) ds
+```
+
+* `θ` rotates the sheet about the spine. `κ(v)` is the curl, and it is stronger on the row you grabbed, so a corner drag leads with that corner. `dir` makes the free edge lead in the direction of the turn.
+* Integrating angles, instead of moving vertices directly, keeps the paper from ever stretching: every row stays exactly one page wide (a unit test checks this). The clamp to π makes the leading edge land flat first.
+* While you drag, the sheet follows the mouse exactly: bisection finds the θ that puts the grabbed edge under the cursor (`solve_theta_for_edge`). When you let go, a quick flick or carrying the edge past the spine completes the turn; otherwise the page falls back.
+* Normals are computed from the deformed grid, so the curl is lit correctly. Both faces use one mesh, and the shader picks the front or back texture with `@builtin(front_facing)`.
+* The shadow on the pages underneath is analytic. The CPU computes the sheet's X footprint and height, and the shader turns that into an umbra/penumbra with a light-direction offset.
+
+---
+
+## Exact crate versions
+
+These are pinned in the root `Cargo.toml` under `[workspace.dependencies]`. `wgpu` and `winit` are deliberately held at the versions egui 0.38 is built against. egui-wgpu 0.38 requires `wgpu ^30` and `winit ^0.30.13`, even though wgpu 31 and winit 0.31 betas exist.
+
+```toml
+[workspace.dependencies]
+wgpu              = "30.0.2"
+winit             = "0.30.13"
+egui              = { version = "0.38.1", features = ["default_fonts", "monochrome_emoji_fonts"] }
+egui-wgpu         = { version = "0.38.1", features = ["winit"] }
+egui-winit        = "0.38.1"
+pollster          = "1.0.3"
+pdfium-render     = { version = "0.9.7", default-features = false, features = ["pdfium_latest", "thread_safe"] }
+rusqlite          = { version = "0.44.0", features = ["bundled"] }   # pulls libsqlite3-sys 0.41.0
+rayon             = "1.12.0"
+crossbeam-channel = "0.5.17"
+lru               = "0.19.2"
+parking_lot       = "0.12.5"
+glam              = { version = "0.34.3", features = ["bytemuck"] }
+bytemuck          = { version = "1.25.2", features = ["derive"] }
+rfd               = "0.18.0"
+directories       = "6.0.0"
+anyhow            = "1.0.105"
+thiserror         = "2.0.21"
+log               = "0.4.35"
+env_logger        = "0.11.13"
+```
+
+`Cargo.lock` is committed, so builds are reproducible.
+
+---
+
+## Controls
+
+| Input | Action |
+|---|---|
+| Drag a page (anywhere, corners curl most) | Turn it by hand. Flick to throw it. |
+| Click a page, or mouse wheel | Flip forward or back |
+| `→` `PgDn` `Space` / `←` `PgUp` `Backspace` | Flip. Repeated presses queue up and speed the animation. |
+| `Home` / `End` | First / last page |
+| `Ctrl` + wheel, `+` / `-` | Zoom at the cursor (re-renders the PDF at a higher resolution) |
+| Right or middle drag | Pan |
+| `0` | Reset the view |
+| `B` | Bookmark the current spread |
+| `L` | Switch between warm paper and night light |
+| `H` | Hide or show the HUD |
+| `Ctrl+O` | Open a PDF |
+| `F11`, `Esc` | Fullscreen; close panels |
+
+The HUD has a top bar (open, shelf, contents and notes, bookmark, light, zoom, help) and a bottom navigator (first/previous/next/last, page slider, *go to page* box). The **Reading tools** window has three tabs: the PDF outline (TOC), your bookmarks, and a note editor for each visible page plus a list of all notes. The **Shelf** lists recently opened books with their progress.
+
+---
+
+## Persistence (SQLite)
+
+| Table | Columns |
+|---|---|
+| `books` | `path` (unique, canonical), `title`, `page_count`, `file_size`, `current_page`, `last_opened` |
+| `bookmarks` | `book_id → books`, `page`, `label` (nearest TOC heading), unique per page |
+| `notes` | `book_id → books`, `page`, `body`, `created_at`, `updated_at`, unique per page |
+
+The schema is versioned with `PRAGMA user_version` (append to `MIGRATIONS` in `library.rs`). WAL mode is on, and foreign keys cascade when a book is removed from the shelf.
+
+---
+
+## Development
+
+```bash
+cargo test --workspace                 # 34 unit tests: spreads, SQLite, cache, mips, engine, curl, turn FSM, camera, HUD
+cargo clippy --workspace --all-targets
+
+# PDF pipeline without a GPU: prints metadata + outline, writes page.ppm
+cargo run -p pdf_loader --example rasterize -- book.pdf 10 page.ppm
+
+# Renderer without a window: renders 7 poses (curl stages, night) to PPM
+cargo run -p render_3d --example snapshot -- out_dir
+```
+
+These examples also work on machines without a GPU. On Linux, install a software Vulkan driver (`mesa-vulkan-drivers`) and set `WGPU_BACKEND=vulkan`.
+
+### TODO markers (tuning and polish)
+
+* `render_3d/src/geometry.rs`: rows bend independently, so very diagonal corner drags shear the sheet slightly. Possible fixes are a cone or cylinder deformation, or moving the curl into a vertex shader.
+* `render_3d/src/shaders/book.wgsl`: replace the analytic turn shadow with a shadow map; add an optional inverted night mode.
+* `render_3d/src/texture_cache.rs`: size the VRAM budget from the adapter; pin on-screen pages.
+* `pdf_loader/src/pdfium_backend.rs`: password prompt for encrypted PDFs; static PDFium linking.
+* `pdf_loader/src/engine.rs`: render tiles instead of whole pages beyond the top resolution tier.
+* `book_state/src/library.rs`: identify books by a content hash so moved or renamed files keep their notes.
+* `app/src/reader.rs`: per-page aspect ratio for PDFs with mixed page sizes.
+* `app/src/gpu.rs`: recover from device loss (driver reset, TDR).
+* `app/src/app.rs`: use an async file dialog.
+
+## Licenses
+
+The Bookify code is MIT OR Apache-2.0. PDFium is BSD-3-Clause / Apache-2.0; see `vendor/pdfium/LICENSE`, which `package-windows.ps1` copies into `dist/`.

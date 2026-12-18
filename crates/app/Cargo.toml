@@ -1,0 +1,29 @@
+[package]
+name = "bookify"
+description = "Local-first 3D PDF book reader."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "bookify"
+path = "src/main.rs"
+
+[dependencies]
+pdf_loader.workspace = true
+render_3d.workspace = true
+book_state.workspace = true
+ui_hud.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true
+glam.workspace = true
+rfd.workspace = true
+directories.workspace = true
+pollster.workspace = true
+anyhow.workspace = true
+log.workspace = true
+env_logger.workspace = true
