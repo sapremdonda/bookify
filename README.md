@@ -39,6 +39,10 @@ cargo run --release -- --demo          # procedural book, no PDFium needed
 powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 ```
 
+### Downloads
+
+Every push to `main` triggers `.github/workflows/release.yml`. It runs the tests and clippy on a Windows runner, builds the release, and publishes a GitHub release named `v<version>-build.<N>` with **Bookify-windows-x64.zip** (`bookify.exe` + `pdfium.dll`). Builds are Windows x64 only.
+
 Release builds use the Windows GUI subsystem, so no console window opens. Debug builds keep the console, which shows log output (set `RUST_LOG=debug` for more).
 
 ### Windows build and dependency notes

@@ -30,8 +30,9 @@ New-Item -ItemType Directory -Force -Path $dest | Out-Null
 $archive = Join-Path $env:TEMP $asset
 Write-Host "Downloading $url"
 Invoke-WebRequest -Uri $url -OutFile $archive -UseBasicParsing
-# tar.exe ships with Windows 10 1803+.
-tar -xzf $archive -C $dest
+# Use Windows' own bsdtar (ships with Windows 10 1803+), not a Git/MSYS tar that may be on PATH.
+& (Join-Path $env:SystemRoot "System32\tar.exe") -xzf $archive -C $dest
+if ($LASTEXITCODE -ne 0) { throw "tar failed with exit code $LASTEXITCODE" }
 Remove-Item $archive
 
 $dll = Join-Path $dest "bin\pdfium.dll"

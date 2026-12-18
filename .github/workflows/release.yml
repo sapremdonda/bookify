@@ -1,0 +1,60 @@
+# Build Bookify on Windows for every push to main and publish a GitHub release
+# containing a portable zip (bookify.exe + pdfium.dll).
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Build release and package
+        run: scripts\package-windows.ps1
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $short = "${{ github.sha }}".Substring(0, 7)
+          $tag = "v$version-build.${{ github.run_number }}"
+          $subject = git log -1 --format=%s
+          $notes = @"
+          Automated build of $short on main.
+
+          $subject
+
+          Download **Bookify-windows-x64.zip**, extract it anywhere, and run ``bookify.exe``. Keep ``pdfium.dll`` next to the exe.
+          "@
+          gh release create $tag "dist\Bookify-windows-x64.zip" `
+            --target "${{ github.sha }}" `
+            --title "Bookify $version (build ${{ github.run_number }}, $short)" `
+            --notes $notes `
+            --latest
