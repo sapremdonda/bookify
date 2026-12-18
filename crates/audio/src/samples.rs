@@ -210,17 +210,40 @@ pub fn make_clip(
         })
         .collect();
 
-    // Peak-normalise to -3 dBFS so different recordings sit at similar levels; the
-    // mixer sets the final balance.
+    // Level-match recordings so the mixer's balance holds whatever file is used:
+    // one-shots by peak (-3 dBFS), loops by average loudness (RMS -18 dBFS, i.e. a
+    // steady background), never letting a loop's peaks clip.
     let peak = frames
         .iter()
         .flat_map(|f| f.iter())
         .fold(0.0f32, |m, s| m.max(s.abs()));
+    let rms = (frames
+        .iter()
+        .map(|f| f[0] * f[0] + f[1] * f[1])
+        .sum::<f32>()
+        / (2 * frames.len().max(1)) as f32)
+        .sqrt();
     if peak > 1e-4 {
-        let g = 0.707 / peak;
-        for f in &mut frames {
-            f[0] *= g;
-            f[1] *= g;
+        if looped {
+            // Loudness-match, then soft-limit: a few loud clicks (a branch, a bump of the
+            // mic) are tamed instead of turning the whole background down to avoid them.
+            let g = 0.126 / rms.max(1e-5);
+            for f in &mut frames {
+                for s in f.iter_mut() {
+                    let x = *s * g;
+                    *s = if x.abs() <= 0.6 {
+                        x
+                    } else {
+                        x.signum() * (0.6 + 0.35 * ((x.abs() - 0.6) / 0.35).tanh())
+                    };
+                }
+            }
+        } else {
+            let g = 0.707 / peak;
+            for f in &mut frames {
+                f[0] *= g;
+                f[1] *= g;
+            }
         }
     }
 
@@ -385,6 +408,10 @@ mod tests {
         assert!(rain.duration_secs(44_100) < 0.7);
         let peak = page.frames.iter().map(|f| f[0].abs()).fold(0.0, f32::max);
         assert!((peak - 0.707).abs() < 0.01);
+        // Loops are matched by loudness: a sine at RMS -18 dBFS.
+        let rms = (rain.frames.iter().map(|f| f[0] * f[0]).sum::<f32>() / rain.frames.len() as f32)
+            .sqrt();
+        assert!((0.11..0.16).contains(&rms), "rms {rms}"); // the crossfade adds a little
         assert!(bank.summary().contains("recorded: rain"));
     }
 

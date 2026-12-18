@@ -1,7 +1,7 @@
 //! Render each sound to a WAV file (no audio device needed):
 //!
 //! ```text
-//! cargo run -p audio --example render_wav -- out_dir
+//! cargo run -p audio --example render_wav -- out_dir [--recorded]
 //! ```
 
 use std::io::Write;
@@ -10,6 +10,8 @@ use std::path::Path;
 use audio::{Ambience, Sfx, Synth};
 
 const SR: u32 = 44_100;
+/// `--recorded`: use the recordings built into the binary instead of synthesis.
+static RECORDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn write_wav(path: &Path, samples: &[f32]) -> std::io::Result<()> {
     let mut f = std::fs::File::create(path)?;
@@ -34,7 +36,15 @@ fn write_wav(path: &Path, samples: &[f32]) -> std::io::Result<()> {
 
 fn render(name: &str, out: &Path, secs: f32, setup: impl FnOnce(&mut Synth)) {
     let mut synth = Synth::new(SR);
+    if RECORDED.load(std::sync::atomic::Ordering::Relaxed) {
+        let (bank, problems) = audio::embedded_bank(SR);
+        assert!(problems.is_empty(), "{problems:?}");
+        synth.set_bank(std::sync::Arc::new(bank));
+    }
     synth.volume = 1.0;
+    // Let the master volume settle before anything plays (the app is already running).
+    let mut warmup = vec![0.0; SR as usize / 5 * 2];
+    synth.render(&mut warmup, 2);
     setup(&mut synth);
     let mut buf = vec![0.0; (SR as f32 * secs) as usize * 2];
     synth.render(&mut buf, 2);
@@ -44,7 +54,17 @@ fn render(name: &str, out: &Path, secs: f32, setup: impl FnOnce(&mut Synth)) {
 }
 
 fn main() {
-    let out = std::path::PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| "sounds".into()));
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    RECORDED.store(
+        args.iter().any(|a| a == "--recorded"),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    let out = std::path::PathBuf::from(
+        args.iter()
+            .find(|a| !a.starts_with("--"))
+            .cloned()
+            .unwrap_or_else(|| "sounds".into()),
+    );
     std::fs::create_dir_all(&out).unwrap();
     let amb = |a: Ambience| move |s: &mut Synth| s.set_ambience(a);
     render(
@@ -101,5 +121,13 @@ fn main() {
     });
     render("switches", &out, 1.0, |s| {
         s.trigger(Sfx::Switch { on: true });
+    });
+    // A reading scene: night crickets, a page turn every 2 s, the lamp switched off at the end.
+    render("scene_night_reading", &out, 8.0, |s| {
+        s.set_ambience(Ambience {
+            crickets: 1.0,
+            wind: 0.06,
+            ..Default::default()
+        });
     });
 }

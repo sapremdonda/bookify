@@ -224,7 +224,7 @@ The book sits on a desk in front of a window. Behind you are a bed, a bookshelf 
 
 ### Sound
 
-Each sound plays a **recording** if one is in `assets/sounds/` (built into the exe) or in your `%APPDATA%\bookify\Bookify\data\sounds\` folder (loaded at launch, for trying sounds without rebuilding). Otherwise a **synthesised** fallback plays. File names, formats and licensing rules are in [`assets/sounds/README.md`](assets/sounds/README.md). **❓ → Controls** shows which sounds are recorded.
+Bookify ships **real CC0 recordings** for every sound: rain, wind, five thunder strikes, a night cricket chorus, morning birdsong, three book page turns, and light-switch clicks. The sources are credited in [`assets/sounds/CREDITS.md`](assets/sounds/CREDITS.md). Each sound plays a **recording** if one is in `assets/sounds/` (built into the exe) or in your `%APPDATA%\bookify\Bookify\data\sounds\` folder (loaded at launch, for trying sounds without rebuilding). Otherwise a **synthesised** fallback plays. File names, formats and licensing rules are in [`assets/sounds/README.md`](assets/sounds/README.md). **❓ → Controls** shows which sounds are recorded.
 
 * **Weather:** rain hiss and droplets, wind that gusts harder in storms and snow, and thunder that rolls in after each lightning flash. Closer strikes are louder and arrive sooner.
 * **Time of day:** birds sing in daylight, most around dawn; crickets chirp at night. Both go quiet in bad weather.

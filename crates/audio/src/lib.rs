@@ -130,6 +130,16 @@ impl Audio {
     }
 }
 
+/// The recordings built into this binary, decoded at `rate` (also used by tests and the
+/// `render_wav` example).
+pub fn embedded_bank(rate: u32) -> (SampleBank, Vec<String>) {
+    let embedded: Vec<(String, Vec<u8>)> = embedded::EMBEDDED
+        .iter()
+        .map(|(n, b)| (n.to_string(), b.to_vec()))
+        .collect();
+    SampleBank::load(&[embedded], rate)
+}
+
 fn load_bank(
     rate: u32,
     user_sounds: Option<PathBuf>,

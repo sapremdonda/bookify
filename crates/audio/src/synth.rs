@@ -461,7 +461,7 @@ impl Synth {
             Sfx::Thunder { delay, loudness } => self.clip_voice(
                 Slot::Thunder,
                 None,
-                0.95 * loudness.clamp(0.1, 1.0),
+                1.35 * loudness.clamp(0.1, 1.0),
                 vary,
                 delay,
                 true,
@@ -674,8 +674,9 @@ impl Synth {
             }
 
             // Window glass: outdoor sound loses its top end.
-            let gl = self.glass[0].lp(out_l, 3200.0, sr);
-            let gr = self.glass[1].lp(out_r, 3200.0, sr);
+            // Through the glass: a gentle top-end roll-off (crickets at 4–8 kHz still carry).
+            let gl = self.glass[0].lp(out_l, 5500.0, sr);
+            let gr = self.glass[1].lp(out_r, 5500.0, sr);
             let mut l = (gl + in_l) * self.gain;
             let mut r = (gr + in_r) * self.gain;
             // Soft clip.
