@@ -1,5 +1,11 @@
 use std::path::PathBuf;
 
+mod reading;
+
+pub use reading::{
+    pen_color32, ExportFormat, HighlightItem, ReadingView, SearchItem, HIGHLIGHT_COLORS,
+};
+
 use egui::{Align2, Color32, CornerRadius, Frame, Key, Margin, RichText, Ui, Vec2};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -30,6 +36,7 @@ pub struct BookView<'a> {
     pub notes: &'a [(u32, String)],
     pub bookmarked: bool,
     pub loading_pages: usize,
+    pub reading: ReadingView<'a>,
 }
 
 impl BookView<'_> {
@@ -189,6 +196,23 @@ pub enum HudAction {
     CheckForUpdates,
     SaveGithubToken(String),
     ClearGithubToken,
+    /// Search the book; empty clears the search.
+    Search(String),
+    /// Jump to the next (+1) or previous (−1) search hit.
+    SearchStep(isize),
+    GoToHit(usize),
+    ToggleHighlighter,
+    SetPenColor(u8),
+    DeleteHighlight(i64),
+    SetHighlightNote {
+        id: i64,
+        note: String,
+    },
+    SetHighlightColor {
+        id: i64,
+        color: u8,
+    },
+    Export(ExportFormat),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -196,6 +220,7 @@ pub enum SidebarTab {
     #[default]
     Contents,
     Bookmarks,
+    Highlights,
     Notes,
 }
 
@@ -218,6 +243,15 @@ pub struct Hud {
     contrast_applied: bool,
     /// Screen rectangles of this frame's panels (points), for the glass renderer.
     pub panel_rects: Vec<egui::Rect>,
+    pub search_open: bool,
+    search_input: String,
+    search_focus: bool,
+    search_dirty_at: Option<f64>,
+    scroll_to_hit: bool,
+    /// Highlight whose note is being edited, and the text.
+    highlight_edit: Option<(i64, String)>,
+    /// Open this page's note in the Notes tab on the next frame.
+    want_note_page: Option<u32>,
 }
 
 /// How panels are drawn this frame (set once at the start of [`Hud::ui`]).
@@ -271,6 +305,14 @@ impl Hud {
     /// Whether any text field is focused (the app should not treat keys as navigation).
     pub fn wants_keyboard(ctx: &egui::Context) -> bool {
         ctx.egui_wants_keyboard_input()
+    }
+
+    /// Show a page's note in the sidebar (clicking its sticky note on the page).
+    pub fn show_note(&mut self, page: u32) {
+        self.visible = true;
+        self.sidebar_open = true;
+        self.tab = SidebarTab::Notes;
+        self.want_note_page = Some(page);
     }
 
     /// Notify the HUD that the visible spread changed so the note editor follows it.
@@ -328,7 +370,7 @@ impl Hud {
                     overlay_frame(model.night).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(msg);
-                            if ui.small_button("✕").clicked() {
+                            if ui.small_button("❌").clicked() {
                                 actions.push(HudAction::DismissStatus);
                             }
                         });
@@ -346,6 +388,9 @@ impl Hud {
                 self.bottom_bar(&ctx, model.night, &book, &mut actions);
                 if self.sidebar_open {
                     self.sidebar(&ctx, model.night, &book, &mut actions);
+                }
+                if self.search_open {
+                    self.search_window(&ctx, model.night, &book.reading, &mut actions);
                 }
             }
             None => self.shelf_open = true,
@@ -396,6 +441,7 @@ impl Hud {
                             ui.label(RichText::new(book.title).strong());
                             ui.separator();
                             ui.toggle_value(&mut self.sidebar_open, "☰ Contents & notes");
+                            self.reading_buttons(ui, &book.reading, actions);
                             let mark = if book.bookmarked {
                                 "🔖 Bookmarked"
                             } else {
@@ -489,7 +535,7 @@ impl Hud {
                         }
                         if ui
                             .button("◀")
-                            .on_hover_text("Previous (←, PgUp, wheel up)")
+                            .on_hover_text("Previous (Left arrow, PgUp, wheel up)")
                             .clicked()
                         {
                             actions.push(HudAction::PrevPage);
@@ -512,7 +558,7 @@ impl Hud {
 
                         if ui
                             .button("▶")
-                            .on_hover_text("Next (→, PgDn, Space, wheel down)")
+                            .on_hover_text("Next (Right arrow, PgDn, Space, wheel down)")
                             .clicked()
                         {
                             actions.push(HudAction::NextPage);
@@ -572,6 +618,11 @@ impl Hud {
                     );
                     ui.selectable_value(
                         &mut self.tab,
+                        SidebarTab::Highlights,
+                        format!("Highlights ({})", book.reading.highlights.len()),
+                    );
+                    ui.selectable_value(
+                        &mut self.tab,
                         SidebarTab::Notes,
                         format!("Notes ({})", book.notes.len()),
                     );
@@ -582,6 +633,7 @@ impl Hud {
                     .show(ui, |ui| match self.tab {
                         SidebarTab::Contents => Self::contents(ui, book, actions),
                         SidebarTab::Bookmarks => Self::bookmarks(ui, book, actions),
+                        SidebarTab::Highlights => self.highlights_tab(ui, book, actions),
                         SidebarTab::Notes => self.notes(ui, book, actions),
                     });
             });
@@ -630,6 +682,12 @@ impl Hud {
 
     fn notes(&mut self, ui: &mut Ui, book: &BookView<'_>, actions: &mut Vec<HudAction>) {
         let visible: Vec<u32> = [book.left, book.right].into_iter().flatten().collect();
+        if let Some(p) = self.want_note_page.take() {
+            if !self.note_dirty {
+                self.note_page = Some(p);
+                self.note_text = find_note(book, p).unwrap_or_default();
+            }
+        }
         if self
             .note_page
             .is_none_or(|p| !visible.contains(&p) && !self.note_dirty)
@@ -646,7 +704,7 @@ impl Hud {
             ui.label("Note for page:");
             for p in &visible {
                 let has = find_note(book, *p).is_some();
-                let label = format!("{}{}", p + 1, if has { " ✎" } else { "" });
+                let label = format!("{}{}", p + 1, if has { " ✏" } else { "" });
                 if ui
                     .selectable_label(self.note_page == Some(*p), label)
                     .clicked()
@@ -692,6 +750,8 @@ impl Hud {
                 }
             });
         }
+        ui.separator();
+        reading::export_row(ui, book, actions);
         ui.separator();
         ui.label(RichText::new("All notes").strong());
         if book.notes.is_empty() {
@@ -749,7 +809,7 @@ impl Hud {
                                     ui.weak("(file missing)");
                                 }
                                 if ui
-                                    .small_button("✕")
+                                    .small_button("❌")
                                     .on_hover_text("Remove from shelf")
                                     .clicked()
                                 {
@@ -791,7 +851,7 @@ impl Hud {
                         for (k, v) in [
                             ("Drag a page", "turn it by hand (flick to throw)"),
                             ("Click page / wheel", "flip forward / back"),
-                            ("← → PgUp PgDn Space", "flip"),
+                            ("Arrow keys, PgUp, PgDn, Space", "flip"),
                             ("Home / End", "first / last page"),
                             ("Ctrl + wheel, + / −", "zoom at cursor"),
                             ("Right drag", "orbit the desk / turn your head"),
@@ -1102,6 +1162,39 @@ mod tests {
         out
     }
 
+    fn test_book() -> BookView<'static> {
+        BookView {
+            title: "T",
+            page_count: 10,
+            left: Some(0),
+            right: Some(1),
+            toc: &[],
+            bookmarks: &[],
+            notes: &[],
+            bookmarked: false,
+            loading_pages: 0,
+            reading: ReadingView::default(),
+        }
+    }
+
+    fn model_with(book: Option<BookView<'static>>) -> HudModel<'static> {
+        HudModel {
+            book,
+            recent: &[],
+            night: false,
+            status: None,
+            diagnostics: "",
+            update: UpdateView::default(),
+            room: RoomControls::default(),
+            weathers: &["Clear"],
+            sky_hour: 12.0,
+            look_around: false,
+            sound: SoundView::default(),
+            settings: SettingsView::default(),
+            glass_active: false,
+        }
+    }
+
     #[test]
     fn renders_without_a_book_and_opens_shelf() {
         let mut hud = Hud::new();
@@ -1138,6 +1231,26 @@ mod tests {
             depth: 0,
         }];
         let notes = [(3, "remember this".to_string())];
+        let highlights = [
+            HighlightItem {
+                id: 7,
+                page: 3,
+                color: 0,
+                text: "a passage".into(),
+                note: String::new(),
+            },
+            HighlightItem {
+                id: 8,
+                page: 5,
+                color: 3,
+                text: "another".into(),
+                note: "why".into(),
+            },
+        ];
+        let hits = [SearchItem {
+            page: 3,
+            snippet: "…lorem ipsum…".into(),
+        }];
         let book = BookView {
             title: "T",
             page_count: 10,
@@ -1148,10 +1261,22 @@ mod tests {
             notes: &notes,
             bookmarked: false,
             loading_pages: 1,
+            reading: ReadingView {
+                highlights: &highlights,
+                search_query: "lorem",
+                search_hits: &hits,
+                search_current: Some(0),
+                text_pages: (4, 10),
+                highlighter: true,
+                pen_color: 2,
+            },
         };
+        hud.open_search();
+        hud.highlight_edit = Some((7, "draft".into()));
         for tab in [
             SidebarTab::Contents,
             SidebarTab::Bookmarks,
+            SidebarTab::Highlights,
             SidebarTab::Notes,
         ] {
             hud.tab = tab;
@@ -1193,5 +1318,48 @@ mod tests {
             hud.panel_rects.len()
         );
         assert_eq!(hud.note_text, "remember this");
+        assert!(hud.search_open);
+    }
+
+    #[test]
+    fn closing_search_clears_it() {
+        let mut hud = Hud::new();
+        hud.search_open = true;
+        let mut book = test_book();
+        book.reading.search_query = "x";
+        let model = model_with(Some(book));
+        hud.search_input = "x".into();
+        assert!(
+            run(&mut hud, &model).is_empty(),
+            "no search while text matches"
+        );
+    }
+
+    /// Every icon in the HUD's text must exist in the bundled fonts, or it shows as a box.
+    #[test]
+    fn every_glyph_is_in_the_fonts() {
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .drop_without_applying_deltas();
+        let sources = [include_str!("hud.rs"), include_str!("hud/reading.rs")];
+        let mut missing = Vec::new();
+        for src in sources {
+            let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+            for lit in code.split('"').skip(1).step_by(2) {
+                for c in lit
+                    .chars()
+                    .filter(|c| *c as u32 > 0x2000 && *c != '\u{fe0f}')
+                {
+                    let ok = ctx.fonts_mut(|f| f.has_glyph(&egui::FontId::proportional(14.0), c));
+                    if !ok && !missing.contains(&c) {
+                        missing.push(c);
+                    }
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "glyphs missing from the fonts: {missing:?}"
+        );
     }
 }

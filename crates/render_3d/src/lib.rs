@@ -27,6 +27,8 @@ pub use geometry::{BookGeometry, CurlParams, Side, TurnDir};
 pub use page_turn::{ActiveTurn, PageTurner, TurnSettled};
 pub use post::{Compositor, GlassMode, GlassPanel};
 pub use quality::{GpuClass, QualityGovernor, QualityLevel, QualitySetting};
-pub use renderer::{BookRenderer, BookScene, PageSlot, TurningSheet};
+pub use renderer::{
+    BookRenderer, BookScene, MarkKind, PageMark, PageSlot, TurningSheet, MAX_MARKS,
+};
 pub use room::RoomLayout;
 pub use texture_cache::TextureCache;

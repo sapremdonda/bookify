@@ -172,6 +172,7 @@ parking_lot       = "0.12.5"
 glam              = { version = "0.34.3", features = ["bytemuck"] }
 bytemuck          = { version = "1.25.2", features = ["derive"] }
 rfd               = "0.18.0"
+docx-rs           = "0.4.22"                # Word export
 ureq              = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "platform-verifier", "gzip"] }
 rustls            = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 zip               = { version = "9.10.0", default-features = false, features = ["deflate"] }
@@ -212,9 +213,18 @@ env_logger        = "0.11.13"
 | `Ctrl` + `,` | Settings (graphics quality, liquid glass, accessibility) |
 | `H` | Hide or show the HUD |
 | `Ctrl+O` | Open a PDF |
+| `Ctrl+F` | Search the book (`Enter` / `Shift+Enter`: next / previous match) |
+| `Ctrl+H`, or hold `Shift` and drag | Highlighter: drag over text to highlight it |
 | `F11`, `Esc` | Fullscreen; close panels |
 
-The HUD has a top bar (open, shelf, contents and notes, bookmark, room, lamp, look around, zoom, help) and a bottom navigator (first/previous/next/last, page slider, *go to page* box). The **Reading tools** window has three tabs: the PDF outline (TOC), your bookmarks, and a note editor for each visible page plus a list of all notes. The **Shelf** lists recently opened books with their progress. The **🏠 Room** panel sets the time of day (follow your computer's clock, or pick an hour), the weather, the desk lamp and ceiling light brightness, and "night paper" (warmer, softer pages for reading in the dark).
+The HUD has a top bar (open, shelf, contents and notes, bookmark, room, lamp, look around, zoom, help) and a bottom navigator (first/previous/next/last, page slider, *go to page* box). The **Reading tools** window has four tabs: the PDF outline (TOC), your bookmarks, your highlights, and a note editor for each visible page plus a list of all notes. The **Shelf** lists recently opened books with their progress. The **🏠 Room** panel sets the time of day (follow your computer's clock, or pick an hour), the weather, the desk lamp and ceiling light brightness, and "night paper" (warmer, softer pages for reading in the dark).
+
+### Search, highlights and notes
+
+* **🔍 Search** (`Ctrl+F`) looks through the whole book as you type. Every match glows orange on the page, and the list shows each match with its page and some text around it. Click a match to go there. Bookify reads a book's text in the background when you open it, starting at your page, so a big book is searchable within seconds. Scanned PDFs (pictures of pages with no text layer) can't be searched or highlighted.
+* **🖊 Highlight** (`Ctrl+H`, or hold `Shift` at any time) turns a drag on the page into a text selection. Releasing the mouse saves the highlight in the chosen pen colour: yellow, green, blue or pink. In the **Highlights** tab you can recolour a highlight, add a note to it, jump to its page or remove it.
+* **Page notes** show up as a sticky note in the page's top-right corner. Click it to open the note.
+* **Export** (Highlights or Notes tab) saves every highlight, highlight note and page note, grouped by page, as **Markdown** (`.md`) or a **Word document** (`.docx`).
 
 ### The room
 
@@ -260,7 +270,8 @@ To hear the synthesised fallbacks without the app: `cargo run -p audio --example
 | `books` | `path` (unique, canonical), `title`, `page_count`, `file_size`, `current_page`, `last_opened` |
 | `bookmarks` | `book_id → books`, `page`, `label` (nearest TOC heading), unique per page |
 | `notes` | `book_id → books`, `page`, `body`, `created_at`, `updated_at`, unique per page |
-| `settings` | `key`, `value`: room settings (`room.weather`, `room.lamp_on`, `room.hour`, …) |
+| `highlights` | `book_id → books`, `page`, `start`/`end` (character range on the page), `text`, `color`, `note`, `created_at` |
+| `settings` | `key`, `value`: room settings (`room.weather`, `room.lamp_on`, `room.hour`, …), graphics and UI preferences, window placement, highlighter pen |
 
 The schema is versioned with `PRAGMA user_version` (append to `MIGRATIONS` in `library.rs`). WAL mode is on, and foreign keys cascade when a book is removed from the shelf.
 

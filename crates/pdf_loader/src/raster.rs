@@ -28,6 +28,13 @@ pub trait Rasterizer {
     fn close(&mut self);
     /// Render `page` so that its height is `height_px` (width follows the aspect ratio).
     fn render(&mut self, page: u32, height_px: u32) -> Result<RasterImage, RasterError>;
+    /// Text with character positions (empty for image-only pages and formats without text).
+    fn page_text(&mut self, page: u32) -> Result<crate::PageText, RasterError> {
+        Ok(crate::PageText {
+            page,
+            chars: Vec::new(),
+        })
+    }
 }
 
 /// Builds the rasterizer *on the raster thread* (PDFium handles must not cross threads).

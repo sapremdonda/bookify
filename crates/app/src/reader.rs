@@ -1,8 +1,13 @@
 //! An open book: document info, spread layout, turn state, persisted annotations, and the
 //! policy deciding which pages to rasterise at which resolution.
 
-use book_state::{BookId, Library, SpreadLayout};
-use pdf_loader::{DocId, DocumentInfo, PageKey, RenderRequest, ResolutionTier};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use book_state::{BookId, Highlight, Library, SpreadLayout};
+use pdf_loader::{
+    DocId, DocumentInfo, PageKey, PageText, RenderRequest, ResolutionTier, SearchHit,
+};
 use render_3d::{BookGeometry, Camera, PageSlot, PageTurner, TextureCache, TurnDir, TurningSheet};
 
 pub struct Reader {
@@ -14,6 +19,16 @@ pub struct Reader {
     pub bookmarks: Vec<(u32, String)>,
     pub notes: Vec<(u32, String)>,
     pub toc: Vec<ui_hud::TocItem>,
+    pub highlights: Vec<Highlight>,
+    /// The same, for the HUD.
+    pub highlight_items: Vec<ui_hud::HighlightItem>,
+    /// Page text with character positions, filled in the background after opening.
+    pub text: HashMap<u32, Arc<PageText>>,
+    pub search_query: String,
+    pub search_hits: Vec<SearchHit>,
+    pub search_items: Vec<ui_hud::SearchItem>,
+    /// Index of the hit last jumped to.
+    pub search_current: Option<usize>,
     last_requests: Vec<RenderRequest>,
 }
 
@@ -40,6 +55,13 @@ impl Reader {
             bookmarks: Vec::new(),
             notes: Vec::new(),
             toc,
+            highlights: Vec::new(),
+            highlight_items: Vec::new(),
+            text: HashMap::new(),
+            search_query: String::new(),
+            search_hits: Vec::new(),
+            search_items: Vec::new(),
+            search_current: None,
             last_requests: Vec::new(),
         };
         reader.reload_annotations(library)?;
@@ -57,7 +79,104 @@ impl Reader {
             .into_iter()
             .map(|n| (n.page, n.body))
             .collect();
+        self.highlights = library.highlights(self.book_id)?;
+        self.highlight_items = self
+            .highlights
+            .iter()
+            .map(|h| ui_hud::HighlightItem {
+                id: h.id,
+                page: h.page,
+                color: h.color,
+                text: h.text.clone(),
+                note: h.note.clone(),
+            })
+            .collect();
         Ok(())
+    }
+
+    /// A page's text arrived from the background extractor.
+    pub fn add_text(&mut self, text: Arc<PageText>) {
+        if !self.search_query.is_empty() {
+            let mut new = text.find_all(&self.search_query);
+            if !new.is_empty() {
+                let current = self.search_current.map(|i| self.search_hits[i].clone());
+                self.search_hits.append(&mut new);
+                self.search_hits.sort_by_key(|h| (h.page, h.start));
+                self.search_current = current.and_then(|c| {
+                    self.search_hits
+                        .iter()
+                        .position(|h| h.page == c.page && h.start == c.start)
+                });
+                self.sync_search_items();
+            }
+        }
+        self.text.insert(text.page, text);
+    }
+
+    /// Search the whole book (pages whose text has arrived; later pages are added as
+    /// they come in).
+    pub fn search(&mut self, query: &str) {
+        self.search_query = query.trim().to_owned();
+        self.search_current = None;
+        self.search_hits = if self.search_query.is_empty() {
+            Vec::new()
+        } else {
+            let mut pages: Vec<&Arc<PageText>> = self.text.values().collect();
+            pages.sort_by_key(|t| t.page);
+            pages
+                .iter()
+                .flat_map(|t| t.find_all(&self.search_query))
+                .collect()
+        };
+        self.sync_search_items();
+    }
+
+    fn sync_search_items(&mut self) {
+        self.search_items = self
+            .search_hits
+            .iter()
+            .map(|h| ui_hud::SearchItem {
+                page: h.page,
+                snippet: h.snippet.clone(),
+            })
+            .collect();
+    }
+
+    /// Jump `step` hits from the current one (or to the first hit at/after this spread).
+    pub fn step_hit(&mut self, step: isize) {
+        let i = match self.search_current {
+            Some(c) => c as isize + step,
+            None => {
+                let here = self.progress_page();
+                let first = self
+                    .search_hits
+                    .iter()
+                    .position(|h| h.page >= here)
+                    .unwrap_or(0);
+                if step < 0 {
+                    first as isize - 1
+                } else {
+                    first as isize
+                }
+            }
+        };
+        self.go_to_hit(i);
+    }
+
+    /// Go to hit `i` (wrapping), or to the next/previous one after the current.
+    pub fn go_to_hit(&mut self, i: isize) {
+        let n = self.search_hits.len() as isize;
+        if n == 0 {
+            return;
+        }
+        let i = i.rem_euclid(n) as usize;
+        self.search_current = Some(i);
+        let page = self.search_hits[i].page;
+        self.go_to_page(page);
+    }
+
+    pub fn text_coverage(&self) -> (usize, usize) {
+        (self.text.len(), self.info.page_count as usize)
     }
 
     pub fn spread(&self) -> usize {

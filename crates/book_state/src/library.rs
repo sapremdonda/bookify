@@ -49,6 +49,20 @@ pub struct Bookmark {
     pub created_at: i64,
 }
 
+/// A highlighted passage: character range `start..end` of a page's text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Highlight {
+    pub id: i64,
+    pub page: u32,
+    pub start: u32,
+    pub end: u32,
+    pub text: String,
+    /// Index into the app's highlight palette.
+    pub color: u8,
+    pub note: String,
+    pub created_at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Note {
     pub id: i64,
@@ -95,7 +109,22 @@ const MIGRATIONS: &[&str] = &[
         value TEXT NOT NULL
     );
     "#,
-    // v3+: append here, e.g. "ALTER TABLE books ADD COLUMN content_hash TEXT;"
+    // v3: text highlights (with an optional note each)
+    r#"
+    CREATE TABLE highlights (
+        id         INTEGER PRIMARY KEY,
+        book_id    INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+        page       INTEGER NOT NULL,
+        start      INTEGER NOT NULL,
+        end        INTEGER NOT NULL,
+        text       TEXT    NOT NULL,
+        color      INTEGER NOT NULL DEFAULT 0,
+        note       TEXT    NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL
+    );
+    CREATE INDEX highlights_book_page ON highlights(book_id, page);
+    "#,
+    // v4+: append here, e.g. "ALTER TABLE books ADD COLUMN content_hash TEXT;"
     // TODO: identify books by a content hash (first/last 64 KiB + size) as well as the
     // path, so moving or renaming a PDF keeps its progress/bookmarks/notes.
 ];
@@ -304,6 +333,67 @@ impl Library {
         Ok(())
     }
 
+    // ---------------------------------------------------------------- highlights
+
+    pub fn add_highlight(
+        &self,
+        id: BookId,
+        page: u32,
+        start: u32,
+        end: u32,
+        text: &str,
+        color: u8,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO highlights (book_id, page, start, end, text, color, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id.0, page, start, end, text, color, now()],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn highlights(&self, id: BookId) -> Result<Vec<Highlight>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, page, start, end, text, color, note, created_at
+             FROM highlights WHERE book_id = ?1 ORDER BY page, start",
+        )?;
+        let rows = stmt.query_map([id.0], |r| {
+            Ok(Highlight {
+                id: r.get(0)?,
+                page: r.get(1)?,
+                start: r.get(2)?,
+                end: r.get(3)?,
+                text: r.get(4)?,
+                color: r.get(5)?,
+                note: r.get(6)?,
+                created_at: r.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn delete_highlight(&self, highlight: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM highlights WHERE id = ?1", [highlight])?;
+        Ok(())
+    }
+
+    pub fn set_highlight_note(&self, highlight: i64, note: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE highlights SET note = ?2 WHERE id = ?1",
+            params![highlight, note.trim()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_highlight_color(&self, highlight: i64, color: u8) -> Result<()> {
+        self.conn.execute(
+            "UPDATE highlights SET color = ?2 WHERE id = ?1",
+            params![highlight, color],
+        )?;
+        Ok(())
+    }
+
     // ---------------------------------------------------------------- notes
 
     /// Create or replace the note on `page`. An empty/whitespace body deletes it.
@@ -453,6 +543,25 @@ mod tests {
         assert!(lib.book(id).unwrap().is_none());
         assert!(lib.bookmarks(id).unwrap().is_empty());
         assert!(lib.notes(id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn highlights_crud_and_cascade() {
+        let (lib, id) = lib_with_book();
+        let h = lib.add_highlight(id, 4, 10, 25, "a passage", 0).unwrap();
+        lib.add_highlight(id, 2, 0, 5, "first", 1).unwrap();
+        lib.set_highlight_note(h, "  why this matters ").unwrap();
+        lib.set_highlight_color(h, 2).unwrap();
+        let all = lib.highlights(id).unwrap();
+        assert_eq!(all.iter().map(|h| h.page).collect::<Vec<_>>(), [2, 4]);
+        assert_eq!(
+            (all[1].note.as_str(), all[1].color),
+            ("why this matters", 2)
+        );
+        lib.delete_highlight(h).unwrap();
+        assert_eq!(lib.highlights(id).unwrap().len(), 1);
+        lib.forget_book(id).unwrap();
+        assert!(lib.highlights(id).unwrap().is_empty());
     }
 
     #[test]

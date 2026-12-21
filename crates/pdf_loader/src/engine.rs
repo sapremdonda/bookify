@@ -25,6 +25,11 @@ pub enum PdfEvent {
         error: String,
     },
     PageReady(Arc<PageImage>),
+    /// Text (with character positions) of a page, from [`PdfEngine::request_text`].
+    TextReady {
+        doc: DocId,
+        text: Arc<crate::PageText>,
+    },
     PageFailed {
         doc: DocId,
         key: PageKey,
@@ -50,6 +55,8 @@ struct QueueState {
     pending_open: Option<(DocId, PathBuf)>,
     /// Sorted so that `pop()` yields the *most urgent* (lowest priority value) request.
     queue: Vec<RenderRequest>,
+    /// Pages whose text to extract, done only when no page render is waiting.
+    text_queue: std::collections::VecDeque<u32>,
     shutdown: bool,
 }
 
@@ -96,6 +103,7 @@ impl PdfEngine {
             state: Mutex::new(QueueState {
                 pending_open: None,
                 queue: Vec::new(),
+                text_queue: Default::default(),
                 shutdown: false,
             }),
             wake: Condvar::new(),
@@ -136,6 +144,7 @@ impl PdfEngine {
         self.shared.cache.lock().clear();
         let mut st = self.shared.state.lock();
         st.queue.clear();
+        st.text_queue.clear();
         st.pending_open = Some((doc, path.to_path_buf()));
         drop(st);
         self.shared.wake.notify_one();
@@ -169,6 +178,17 @@ impl PdfEngine {
         drop(st);
         self.shared.wake.notify_one();
         (self.shared.notify)();
+    }
+
+    /// Queue text extraction for `pages` of `doc` (background, after any page renders).
+    pub fn request_text(&self, doc: DocId, pages: impl IntoIterator<Item = u32>) {
+        if !self.shared.is_current(doc) {
+            return;
+        }
+        let mut st = self.shared.state.lock();
+        st.text_queue.extend(pages);
+        drop(st);
+        self.shared.wake.notify_one();
     }
 
     /// Drain all pending events (non-blocking).
@@ -206,7 +226,11 @@ fn raster_thread(shared: Arc<Shared>, factory: RasterizerFactory) {
 
     loop {
         let mut st = shared.state.lock();
-        while !st.shutdown && st.pending_open.is_none() && st.queue.is_empty() {
+        while !st.shutdown
+            && st.pending_open.is_none()
+            && st.queue.is_empty()
+            && st.text_queue.is_empty()
+        {
             shared.wake.wait(&mut st);
         }
         if st.shutdown {
@@ -226,7 +250,21 @@ fn raster_thread(shared: Arc<Shared>, factory: RasterizerFactory) {
             shared.send(ev);
             continue;
         }
-        let Some(req) = st.queue.pop() else { continue };
+        let Some(req) = st.queue.pop() else {
+            // No page to render: extract one page of text, then check again.
+            if let Some(page) = st.text_queue.pop_front() {
+                drop(st);
+                let doc = shared.current_doc.load(Ordering::Acquire);
+                match raster.page_text(page) {
+                    Ok(text) => shared.send(PdfEvent::TextReady {
+                        doc,
+                        text: Arc::new(text),
+                    }),
+                    Err(e) => log::debug!("no text for page {page}: {e}"),
+                }
+            }
+            continue;
+        };
         drop(st);
 
         let doc = shared.current_doc.load(Ordering::Acquire);

@@ -8,6 +8,7 @@
 //! bookify [FILE.pdf] [--pdfium-dir DIR] [--demo]
 //! ```
 
+mod annotations;
 mod app;
 mod gpu;
 mod logging;

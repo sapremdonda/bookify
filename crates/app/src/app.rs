@@ -95,6 +95,13 @@ pub struct App {
     loading_pages: usize,
     frame_ms: f32,
     frames_presented: u64,
+    /// Highlights, search hits, selection and sticky notes to draw, per page.
+    page_marks: std::collections::HashMap<u32, Vec<render_3d::PageMark>>,
+    /// Highlighter mode (drag selects text instead of turning pages).
+    highlighter: bool,
+    pen_color: u8,
+    /// Text being dragged over with the highlighter.
+    selection: Option<crate::annotations::Selection>,
     prefs: crate::prefs::Prefs,
     /// Earliest time for the next frame when the quality level caps the frame rate.
     next_frame_at: Option<Instant>,
@@ -147,6 +154,13 @@ impl App {
         let mut camera = Camera::new(Vec2::new(1280.0, 800.0));
         camera.set_bounds(room.inner_min(), room.inner_max());
         camera.set_head(room.head);
+        let pen_color = library
+            .setting("ui.pen")
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<u8>().ok())
+            .unwrap_or(0)
+            % ui_hud::HIGHLIGHT_COLORS.len() as u8;
         let mut app = Self {
             engine,
             library,
@@ -166,6 +180,10 @@ impl App {
             loading_pages: 0,
             frame_ms: 0.0,
             frames_presented: 0,
+            page_marks: Default::default(),
+            highlighter: false,
+            pen_color,
+            selection: None,
             prefs,
             next_frame_at: None,
             animating_last_frame: false,
@@ -197,6 +215,8 @@ impl App {
     fn close_book(&mut self) {
         self.save_progress();
         self.reader = None;
+        self.selection = None;
+        self.hud.search_open = false;
         if let Some(g) = &mut self.gfx {
             g.book.clear_pages();
             g.window.set_title("Bookify");
@@ -293,6 +313,11 @@ impl App {
                     }
                     match Reader::new(info, &self.library) {
                         Ok(reader) => {
+                            // Extract text for search/highlighting, nearest pages first.
+                            let n = reader.info.page_count;
+                            let here = reader.progress_page().min(n.saturating_sub(1));
+                            self.engine
+                                .request_text(reader.doc, (here..n).chain(0..here));
                             self.reader = Some(reader);
                             self.status = None;
                             self.hud.shelf_open = false;
@@ -312,6 +337,13 @@ impl App {
                     if let (Some(r), Some(g)) = (&self.reader, &mut self.gfx) {
                         if img.doc == r.doc {
                             g.book.upload_page(&g.gpu.device, &g.gpu.queue, &img);
+                        }
+                    }
+                }
+                PdfEvent::TextReady { doc, text } => {
+                    if let Some(r) = &mut self.reader {
+                        if doc == r.doc {
+                            r.add_text(text);
                         }
                     }
                 }
@@ -393,6 +425,50 @@ impl App {
                 self.update_room(|s| *s = new);
             }
             HudAction::ToggleLookAround => self.camera.toggle_look_around(),
+            HudAction::Search(q) => {
+                if let Some(r) = &mut self.reader {
+                    r.search(&q);
+                    if !r.search_hits.is_empty() {
+                        r.step_hit(1);
+                        self.hud.follow_search_hit();
+                    }
+                }
+            }
+            HudAction::SearchStep(step) => {
+                if let Some(r) = &mut self.reader {
+                    r.step_hit(step);
+                    self.hud.follow_search_hit();
+                }
+            }
+            HudAction::GoToHit(i) => {
+                if let Some(r) = &mut self.reader {
+                    r.go_to_hit(i as isize);
+                }
+            }
+            HudAction::ToggleHighlighter => {
+                self.highlighter = !self.highlighter;
+                self.selection = None;
+            }
+            HudAction::SetPenColor(c) => {
+                self.pen_color = c % ui_hud::HIGHLIGHT_COLORS.len() as u8;
+                self.highlighter = true;
+                let _ = self
+                    .library
+                    .set_setting("ui.pen", &self.pen_color.to_string());
+            }
+            HudAction::DeleteHighlight(id) => {
+                let r = self.library.delete_highlight(id);
+                self.after_highlight_change(r);
+            }
+            HudAction::SetHighlightNote { id, note } => {
+                let r = self.library.set_highlight_note(id, &note);
+                self.after_highlight_change(r);
+            }
+            HudAction::SetHighlightColor { id, color } => {
+                let r = self.library.set_highlight_color(id, color);
+                self.after_highlight_change(r);
+            }
+            HudAction::Export(format) => self.export(format),
             HudAction::ToggleMute => {
                 let m = !self.audio.muted();
                 self.audio.set_muted(m);
@@ -452,6 +528,148 @@ impl App {
         }
     }
 
+    fn after_highlight_change<T>(&mut self, result: Result<T, impl std::fmt::Display>) {
+        if let Err(e) = result {
+            self.set_status(format!("Saving highlight failed: {e}"));
+        }
+        if let Some(r) = &mut self.reader {
+            let _ = r.reload_annotations(&self.library);
+        }
+    }
+
+    /// Save notes and highlights as Markdown or Word, next to the book by default.
+    fn export(&mut self, format: ui_hud::ExportFormat) {
+        let Some(r) = &self.reader else { return };
+        let (ext, name) = match format {
+            ui_hud::ExportFormat::Markdown => ("md", "Markdown"),
+            ui_hud::ExportFormat::Word => ("docx", "Word document"),
+        };
+        let stem: String = r
+            .info
+            .title
+            .chars()
+            .map(|c| if r#"<>:"/\|?*"#.contains(c) { '_' } else { c })
+            .collect();
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Export notes & highlights")
+            .add_filter(name, &[ext])
+            .set_file_name(format!("{} - notes.{ext}", stem.trim()));
+        if let Some(dir) = r.info.path.parent() {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(path) = dialog.save_file() else {
+            return;
+        };
+        let data = crate::annotations::ExportData {
+            title: &r.info.title,
+            highlights: &r.highlights,
+            notes: &r.notes,
+        };
+        let result = match format {
+            ui_hud::ExportFormat::Markdown => crate::annotations::write_markdown(&data, &path),
+            ui_hud::ExportFormat::Word => crate::annotations::to_docx(&data, &path),
+        };
+        match result {
+            Ok(()) => self.set_status(format!("Exported to {}", path.display())),
+            Err(e) => self.set_status(format!("Export failed: {e}")),
+        }
+    }
+
+    /// The page and page coordinates (0..1, top-left origin) under a screen point.
+    fn page_at(&self, px: Vec2) -> Option<(u32, f32, f32)> {
+        let r = self.reader.as_ref()?;
+        if !r.turner.is_idle() {
+            return None;
+        }
+        let g = r.geometry();
+        let (p, side, _) = self.pick(px)?;
+        let (left, right) = r.visible_pages();
+        let v = (g.page_h * 0.5 - p.y) / g.page_h;
+        match side? {
+            TurnDir::Forward => Some((right?, p.x / g.page_w, v)),
+            TurnDir::Backward => Some((left?, (p.x + g.page_w) / g.page_w, v)),
+        }
+    }
+
+    /// Page coordinates of a screen point on the plane of a visible page (may be
+    /// outside 0..1).
+    fn uv_on_page(&self, px: Vec2, page: u32) -> Option<(f32, f32)> {
+        let r = self.reader.as_ref()?;
+        let g = r.geometry();
+        let (p, _, _) = self.pick(px)?;
+        let v = (g.page_h * 0.5 - p.y) / g.page_h;
+        match r.visible_pages() {
+            (_, Some(rp)) if rp == page => Some((p.x / g.page_w, v)),
+            (Some(lp), _) if lp == page => Some(((p.x + g.page_w) / g.page_w, v)),
+            _ => None,
+        }
+    }
+
+    /// Character index under a screen point, if that page's text is known.
+    fn char_at(&self, px: Vec2) -> Option<(u32, usize)> {
+        let (page, u, v) = self.page_at(px)?;
+        let t = self.reader.as_ref()?.text.get(&page)?;
+        Some((page, t.char_near(u, v)?))
+    }
+
+    /// Store the dragged selection as a highlight.
+    fn finish_selection(&mut self) {
+        let Some(sel) = self.selection.take() else {
+            return;
+        };
+        let Some(r) = &mut self.reader else { return };
+        let Some(t) = r.text.get(&sel.page) else {
+            return;
+        };
+        let (a, b) = sel.range();
+        let text = t.text_range(a, b);
+        let text = text.trim();
+        if text.chars().count() < 2 {
+            return;
+        }
+        let result = self.library.add_highlight(
+            r.book_id,
+            sel.page,
+            a as u32,
+            b as u32,
+            text,
+            self.pen_color,
+        );
+        self.after_highlight_change(result);
+    }
+
+    fn rebuild_marks(&mut self) {
+        let Some(r) = &self.reader else {
+            self.page_marks.clear();
+            return;
+        };
+        let (l, rt) = r.visible_pages();
+        let base = l.or(rt).unwrap_or(0);
+        // The open spread plus the sheets that can be mid-turn.
+        let wanted = |p: u32| p + 3 >= base && p <= base + 4;
+        self.page_marks = crate::annotations::build_marks(
+            &r.text,
+            &r.highlights,
+            &r.search_hits,
+            self.selection,
+            r.notes.iter().map(|(p, _)| *p),
+            wanted,
+        );
+        // The hit being looked at glows a little stronger: draw it twice.
+        if let Some(hit) = r.search_current.and_then(|i| r.search_hits.get(i)) {
+            if let (true, Some(t)) = (wanted(hit.page), r.text.get(&hit.page)) {
+                let v = self.page_marks.entry(hit.page).or_default();
+                v.extend(t.rects_for(hit.start, hit.end).into_iter().map(|rect| {
+                    render_3d::PageMark {
+                        rect,
+                        color: crate::annotations::SEARCH_COLOR,
+                        kind: render_3d::MarkKind::Search,
+                    }
+                }));
+            }
+        }
+    }
+
     fn toggle_bookmark(&mut self) {
         if let Some(r) = &mut self.reader {
             if let Err(e) = r.toggle_bookmark(&self.library) {
@@ -494,15 +712,29 @@ impl App {
                     .filter(|g| g.window.fullscreen().is_some())
                 {
                     g.window.set_fullscreen(None);
-                } else if self.hud.sidebar_open || self.hud.help_open {
+                } else if self.selection.is_some() {
+                    self.selection = None;
+                } else if self.highlighter {
+                    self.highlighter = false;
+                } else if self.hud.sidebar_open || self.hud.help_open || self.hud.search_open {
                     self.hud.sidebar_open = false;
                     self.hud.help_open = false;
+                    if self.hud.search_open {
+                        self.hud.search_open = false;
+                        self.apply(HudAction::Search(String::new()));
+                    }
                 } else if self.reader.is_some() {
                     self.hud.shelf_open = false;
                 }
             }
             Key::Character(c) => match c.as_str() {
                 "o" | "O" if ctrl => self.pick_file(),
+                "f" | "F" if ctrl => {
+                    if self.reader.is_some() {
+                        self.hud.open_search();
+                    }
+                }
+                "h" | "H" if ctrl => self.apply(HudAction::ToggleHighlighter),
                 "b" | "B" => self.toggle_bookmark(),
                 "l" | "L" => self.apply(HudAction::ToggleLamp),
                 "c" | "C" if !ctrl => self.update_room(|s| s.ceiling_on = !s.ceiling_on),
@@ -540,6 +772,28 @@ impl App {
     fn on_mouse_button(&mut self, button: MouseButton, state: ElementState) {
         match (button, state) {
             (MouseButton::Left, ElementState::Pressed) => {
+                // Highlighter (or Shift+drag): select text instead of turning the page.
+                if self.highlighter || self.modifiers.shift_key() {
+                    if let Some((page, i)) = self.char_at(self.pointer.pos) {
+                        self.selection = Some(crate::annotations::Selection {
+                            page,
+                            anchor: i,
+                            head: i,
+                        });
+                        return;
+                    }
+                }
+                // Clicking a sticky note opens the page's note.
+                if let Some((page, u, v)) = self.page_at(self.pointer.pos) {
+                    let has_note = self
+                        .reader
+                        .as_ref()
+                        .is_some_and(|r| r.notes.iter().any(|(p, _)| *p == page));
+                    if has_note && crate::annotations::is_on_sticky(u, v) {
+                        self.hud.show_note(page);
+                        return;
+                    }
+                }
                 let (side, grab_v) = self
                     .pick(self.pointer.pos)
                     .map(|(_, s, v)| (s, v))
@@ -553,6 +807,10 @@ impl App {
                 });
             }
             (MouseButton::Left, ElementState::Released) => {
+                if self.selection.is_some() {
+                    self.finish_selection();
+                    return;
+                }
                 let Some(press) = self.pointer.press.take() else {
                     return;
                 };
@@ -585,6 +843,16 @@ impl App {
         if let Some(last) = self.pointer.rotate_last {
             self.camera.rotate_pixels(pos - last);
             self.pointer.rotate_last = Some(pos);
+        }
+        if let Some(sel) = self.selection {
+            let head = self.uv_on_page(pos, sel.page).and_then(|(u, v)| {
+                let t = self.reader.as_ref()?.text.get(&sel.page)?;
+                t.char_closest(u, v)
+            });
+            if let Some(head) = head {
+                self.selection = Some(crate::annotations::Selection { head, ..sel });
+            }
+            return;
         }
         let world = self.pick(pos).map(|(p, _, _)| p);
         let (Some(press), Some(r)) = (&mut self.pointer.press, &mut self.reader) else {
@@ -677,6 +945,7 @@ impl App {
             }
         }
 
+        self.rebuild_marks();
         let Some(g) = &mut self.gfx else { return };
         let (w, h) = g.gpu.size();
         self.camera.set_viewport(Vec2::new(w as f32, h as f32));
@@ -716,6 +985,15 @@ impl App {
                 notes: &r.notes,
                 bookmarked: r.is_bookmarked(),
                 loading_pages: self.loading_pages,
+                reading: ui_hud::ReadingView {
+                    highlights: &r.highlight_items,
+                    search_query: &r.search_query,
+                    search_hits: &r.search_items,
+                    search_current: r.search_current,
+                    text_pages: r.text_coverage(),
+                    highlighter: self.highlighter,
+                    pen_color: self.pen_color,
+                },
             }
         });
         let night = self.env.params().room_brightness() < 0.12;
@@ -791,6 +1069,7 @@ impl App {
                 ),
             };
             let scene = BookScene {
+                marks: &self.page_marks,
                 camera: &self.camera,
                 env: self.env.params(),
                 room: &self.room,

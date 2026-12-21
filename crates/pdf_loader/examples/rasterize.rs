@@ -61,6 +61,25 @@ fn main() {
         }
     }
 
+    // Text with positions, and a search.
+    engine.request_text(doc, [page]);
+    if let PdfEvent::TextReady { text, .. } = next(&engine) {
+        let s = text.string();
+        println!(
+            "page {page} text: {} chars, starts {:?}",
+            text.chars.len(),
+            s.chars().take(80).collect::<String>()
+        );
+        if let Some(word) = s.split_whitespace().nth(3) {
+            let hits = text.find_all(word);
+            println!(
+                "search {word:?}: {} hits, first at {:?}",
+                hits.len(),
+                hits.first().map(|h| text.rects_for(h.start, h.end))
+            );
+        }
+    }
+
     let key = PageKey {
         page,
         tier: ResolutionTier(1),

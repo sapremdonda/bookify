@@ -125,6 +125,41 @@ impl PdfiumRasterizer {
 }
 
 impl Rasterizer for PdfiumRasterizer {
+    fn page_text(&mut self, page: u32) -> Result<crate::PageText, RasterError> {
+        let doc = self.doc.as_ref().ok_or(RasterError::NoDocument)?;
+        let err = |e: PdfiumError| RasterError::Render {
+            page,
+            msg: e.to_string(),
+        };
+        let pdf_page = doc.pages().get(page as PdfPageIndex).map_err(err)?;
+        let (w, h) = (
+            pdf_page.width().value.max(1.0),
+            pdf_page.height().value.max(1.0),
+        );
+        let text = pdf_page.text().map_err(err)?;
+        let chars = text
+            .chars()
+            .iter()
+            .filter_map(|ch| {
+                let c = ch.unicode_char()?;
+                // PDF space has its origin bottom-left; convert to 0..1 from the top-left.
+                let rect = ch
+                    .tight_bounds()
+                    .map(|b| {
+                        [
+                            b.left().value / w,
+                            1.0 - b.top().value / h,
+                            b.right().value / w,
+                            1.0 - b.bottom().value / h,
+                        ]
+                    })
+                    .unwrap_or([0.0; 4]);
+                Some(crate::TextChar::new(c, rect))
+            })
+            .collect();
+        Ok(crate::PageText { page, chars })
+    }
+
     fn open(&mut self, doc_id: DocId, path: &Path) -> Result<DocumentInfo, RasterError> {
         self.doc = None;
         // TODO: prompt for a password in the HUD and retry for encrypted PDFs.

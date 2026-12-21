@@ -34,10 +34,18 @@ struct Globals {
     book_extent: vec4<f32>,   // xy cover half extents
 };
 
+const MAX_MARKS: u32 = 64u;
+
 struct Object {
     color: vec4<f32>,
     // x material, y receives turn shadow, z back-face brightness
     params: vec4<f32>,
+    // x marks on the front face, y on the back face (stored after the front ones)
+    counts: vec4<f32>,
+    // page-space rects (x0, y0, x1, y1; y from the top)
+    marks: array<vec4<f32>, MAX_MARKS>,
+    // rgb, w = kind (0 highlight, 1 search, 2 selection, 3 sticky note)
+    mark_colors: array<vec4<f32>, MAX_MARKS>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -319,6 +327,43 @@ fn turn_shadow(world: vec3<f32>) -> f32 {
     return 1.0 - strength * occ;
 }
 
+// Highlights, search matches, the live selection and sticky notes, painted on the paper.
+fn apply_marks(paper: vec3<f32>, uv_in: vec2<f32>, is_front: bool) -> vec3<f32> {
+    var c = paper;
+    let nf = u32(obj.counts.x + 0.5);
+    let nb = u32(obj.counts.y + 0.5);
+    let first = select(nf, 0u, is_front);
+    let count = select(nb, nf, is_front);
+    // The back face's page image is mirrored.
+    let uv = select(vec2<f32>(1.0 - uv_in.x, uv_in.y), uv_in, is_front);
+    for (var i = 0u; i < count; i++) {
+        let r = obj.marks[first + i];
+        let m = obj.mark_colors[first + i];
+        let kind = u32(m.w + 0.5);
+        // Ink bleeds a little past the glyph boxes, like a real highlighter.
+        let pad = select(vec2<f32>(0.002, 0.003), vec2<f32>(0.0), kind == 3u);
+        let inside = uv.x >= r.x - pad.x && uv.x <= r.z + pad.x && uv.y >= r.y - pad.y && uv.y <= r.w + pad.y;
+        if (!inside) {
+            continue;
+        }
+        switch kind {
+            case 0u: { c = c * m.rgb; }
+            case 1u: { c = mix(c, c * m.rgb, 0.85); }
+            case 2u: { c = mix(c, m.rgb, 0.35); }
+            default: {
+                // Sticky note: paper colour, a darker band at the top, faint ruled lines.
+                let lv = (uv.y - r.y) / max(r.w - r.y, 1e-4);
+                var note = m.rgb;
+                note *= mix(0.86, 1.0, smoothstep(0.0, 0.16, lv));
+                let rule = fract(lv * 7.0);
+                note *= 1.0 - 0.12 * (1.0 - smoothstep(0.0, 0.07, abs(rule - 0.5))) * step(0.22, lv);
+                c = note;
+            }
+        }
+    }
+    return c;
+}
+
 fn sd_box(p: vec2<f32>, b: vec2<f32>) -> f32 {
     let q = abs(p) - b;
     return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0);
@@ -353,6 +398,7 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
             if (g.window_misc.z > 0.5) {
                 base *= 0.985 + 0.03 * value_noise(in.uv * vec2<f32>(380.0, 520.0));
             }
+            base = apply_marks(base, in.uv, is_front);
             let spine_d = length(vec2<f32>(w.x, w.z * 0.5));
             occlusion = mix(1.0 - g.ambient.w, 1.0, smoothstep(0.0, 0.14 * page_w, spine_d));
             occlusion *= mix(0.93, 1.0, smoothstep(0.0, 0.03, page_w - abs(w.x)));

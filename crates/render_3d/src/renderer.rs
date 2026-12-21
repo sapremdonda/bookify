@@ -51,6 +51,8 @@ pub struct BookScene<'a> {
     pub left: PageSlot,
     pub right: PageSlot,
     pub turning: Option<TurningSheet>,
+    /// Marks to draw on each PDF page (highlights, search hits, selection, sticky notes).
+    pub marks: &'a std::collections::HashMap<u32, Vec<PageMark>>,
 }
 
 #[repr(C)]
@@ -83,6 +85,34 @@ struct Globals {
 struct ObjectUniform {
     color: [f32; 4],
     params: [f32; 4],
+    /// x: marks on the front face, y: marks on the back face (after the front ones).
+    counts: [f32; 4],
+    marks: [[f32; 4]; MAX_MARKS],
+    mark_colors: [[f32; 4]; MAX_MARKS],
+}
+
+/// Most marks (highlights, search hits, sticky notes…) drawn on one page object.
+pub const MAX_MARKS: usize = 64;
+
+/// Something drawn on a page: a highlight, a search match, the live selection or a
+/// sticky note. `rect` is in page coordinates (0..1, y from the top).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageMark {
+    pub rect: [f32; 4],
+    pub color: [f32; 3],
+    pub kind: MarkKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkKind {
+    /// Highlighter ink (multiplied into the paper).
+    Highlight = 0,
+    /// A search match.
+    Search = 1,
+    /// Text being selected right now.
+    Selection = 2,
+    /// A sticky note stuck on the page.
+    Sticky = 3,
 }
 
 const MAT_PAPER: f32 = 0.0;
@@ -190,10 +220,31 @@ impl DrawObject {
     }
 
     fn set(&self, queue: &wgpu::Queue, color: glam::Vec3, params: Vec4) {
-        let u = ObjectUniform {
+        self.set_marks(queue, color, params, &[], &[]);
+    }
+
+    fn set_marks(
+        &self,
+        queue: &wgpu::Queue,
+        color: glam::Vec3,
+        params: Vec4,
+        front: &[PageMark],
+        back: &[PageMark],
+    ) {
+        let mut u = ObjectUniform {
             color: color.extend(1.0).into(),
             params: params.into(),
+            counts: [0.0; 4],
+            marks: [[0.0; 4]; MAX_MARKS],
+            mark_colors: [[0.0; 4]; MAX_MARKS],
         };
+        let nf = front.len().min(MAX_MARKS);
+        let nb = back.len().min(MAX_MARKS - nf);
+        for (i, m) in front[..nf].iter().chain(&back[..nb]).enumerate() {
+            u.marks[i] = m.rect;
+            u.mark_colors[i] = [m.color[0], m.color[1], m.color[2], m.kind as u32 as f32];
+        }
+        u.counts = [nf as f32, nb as f32, 0.0, 0.0];
         queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&u));
     }
 }
@@ -665,10 +716,26 @@ impl BookRenderer {
             glam::Vec3::new(0.93, 0.9, 0.83),
             Vec4::new(MAT_EDGES, 0.0, 1.0, 0.0),
         );
-        self.obj_left.set(queue, glam::Vec3::ONE, paper);
-        self.obj_right.set(queue, glam::Vec3::ONE, paper);
-        self.obj_turning
-            .set(queue, glam::Vec3::ONE, Vec4::new(MAT_PAPER, 0.0, 0.97, 0.0));
+        let marks_for = |slot: PageSlot| -> &[PageMark] {
+            match slot {
+                PageSlot::Page(p) => scene.marks.get(&p).map_or(&[][..], |v| v.as_slice()),
+                _ => &[],
+            }
+        };
+        self.obj_left
+            .set_marks(queue, glam::Vec3::ONE, paper, marks_for(scene.left), &[]);
+        self.obj_right
+            .set_marks(queue, glam::Vec3::ONE, paper, marks_for(scene.right), &[]);
+        let (tf, tb) = scene.turning.map_or((&[][..], &[][..]), |t| {
+            (marks_for(t.front), marks_for(t.back))
+        });
+        self.obj_turning.set_marks(
+            queue,
+            glam::Vec3::ONE,
+            Vec4::new(MAT_PAPER, 0.0, 0.97, 0.0),
+            tf,
+            tb,
+        );
 
         // Touch every texture we are about to bind so the LRU keeps them resident.
         let slots = [

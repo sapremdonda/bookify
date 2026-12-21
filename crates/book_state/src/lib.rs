@@ -8,5 +8,5 @@
 pub mod library;
 pub mod spread;
 
-pub use library::{BookId, BookRecord, Bookmark, Library, LibraryError, Note};
+pub use library::{BookId, BookRecord, Bookmark, Highlight, Library, LibraryError, Note};
 pub use spread::{Spread, SpreadLayout};

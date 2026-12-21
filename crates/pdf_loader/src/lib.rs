@@ -26,6 +26,7 @@ mod mips;
 #[cfg(feature = "pdfium")]
 mod pdfium_backend;
 mod raster;
+mod text;
 mod types;
 
 pub use cache::PageCache;
@@ -35,4 +36,5 @@ pub use mips::build_mip_chain;
 #[cfg(feature = "pdfium")]
 pub use pdfium_backend::PdfiumRasterizer;
 pub use raster::{RasterError, RasterImage, Rasterizer, RasterizerFactory};
+pub use text::{PageText, SearchHit, TextChar};
 pub use types::{DocId, DocumentInfo, PageImage, PageKey, RenderRequest, ResolutionTier, TocEntry};

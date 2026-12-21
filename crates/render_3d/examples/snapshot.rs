@@ -12,7 +12,7 @@ use glam::Vec2;
 use pdf_loader::{build_mip_chain, DemoRasterizer, PageImage, PageKey, Rasterizer, ResolutionTier};
 use render_3d::{
     BookGeometry, BookRenderer, BookScene, Camera, CameraMode, CurlParams, EnvSettings,
-    Environment, PageSlot, RoomLayout, TurnDir, TurningSheet, Weather,
+    Environment, MarkKind, PageMark, PageSlot, RoomLayout, TurnDir, TurningSheet, Weather,
 };
 
 const W: u32 = 1280;
@@ -203,6 +203,46 @@ fn main() {
         ),
     ];
 
+    // Sample marks on page 2 (the right page in the reading shots) and page 1.
+    let mut marks = std::collections::HashMap::new();
+    marks.insert(
+        2u32,
+        vec![
+            PageMark {
+                rect: [0.12, 0.245, 0.88, 0.262],
+                color: [1.0, 0.9, 0.35],
+                kind: MarkKind::Highlight,
+            },
+            PageMark {
+                rect: [0.12, 0.267, 0.6, 0.284],
+                color: [1.0, 0.9, 0.35],
+                kind: MarkKind::Highlight,
+            },
+            PageMark {
+                rect: [0.3, 0.42, 0.45, 0.437],
+                color: [1.0, 0.62, 0.25],
+                kind: MarkKind::Search,
+            },
+            PageMark {
+                rect: [0.12, 0.55, 0.7, 0.57],
+                color: [0.45, 0.65, 1.0],
+                kind: MarkKind::Selection,
+            },
+            PageMark {
+                rect: [0.66, 0.03, 0.9, 0.17],
+                color: [1.0, 0.93, 0.55],
+                kind: MarkKind::Sticky,
+            },
+        ],
+    );
+    marks.insert(
+        1u32,
+        vec![PageMark {
+            rect: [0.12, 0.3, 0.88, 0.317],
+            color: [0.6, 1.0, 0.6],
+            kind: MarkKind::Highlight,
+        }],
+    );
     for (name, hour, weather, lamp_on, ceiling_on, pose, curl) in shots {
         let settings = EnvSettings {
             follow_clock: false,
@@ -235,6 +275,7 @@ fn main() {
         }
         camera.snap();
         let scene = BookScene {
+            marks: &marks,
             camera: &camera,
             env: &params,
             room: &room,
