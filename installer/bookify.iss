@@ -22,7 +22,7 @@
 
 #define AppName "Bookify"
 #define AppExe "bookify.exe"
-#define AppPublisher "Saprem Donda"
+#define AppPublisher "Bookify"
 
 [Setup]
 ; Never change AppId: it is how upgrades find the existing installation.
@@ -34,7 +34,7 @@ VersionInfoVersion={#AppVersion}.{#AppBuild}
 VersionInfoProductVersion={#AppVersion}.{#AppBuild}
 VersionInfoDescription={#AppName} Setup
 AppPublisher={#AppPublisher}
-AppCopyright=Copyright (c) 2026 {#AppPublisher}
+AppCopyright=Copyright (c) 2026 The Bookify authors
 
 ; Per-user install: {autopf} = %LOCALAPPDATA%\Programs when not elevated.
 PrivilegesRequired=lowest

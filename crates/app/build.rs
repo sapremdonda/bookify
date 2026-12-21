@@ -25,10 +25,10 @@ fn main() {
         res.set_icon("../../assets/bookify.ico")
             .set("ProductName", "Bookify")
             .set("FileDescription", "Bookify - 3D PDF reader")
-            .set("CompanyName", "Saprem Donda")
+            .set("CompanyName", "Bookify")
             .set(
                 "LegalCopyright",
-                "Copyright (c) 2026 Saprem Donda. MIT OR Apache-2.0.",
+                "Copyright (c) 2026 The Bookify authors. MIT OR Apache-2.0.",
             )
             .set("OriginalFilename", "bookify.exe")
             .set("ProductVersion", &format!("{version} (build {build})"))
