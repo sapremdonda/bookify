@@ -20,18 +20,26 @@
 //! rasterizer per thread with its own `fz_context`; the [`Rasterizer`] trait is the seam.
 
 mod cache;
+mod cbz;
 mod demo_backend;
 mod engine;
+mod epub;
+mod formats;
+mod html;
 mod mips;
 #[cfg(feature = "pdfium")]
 mod pdfium_backend;
 mod raster;
 mod text;
 mod types;
+pub mod typeset;
 
 pub use cache::PageCache;
+pub use cbz::CbzRasterizer;
 pub use demo_backend::DemoRasterizer;
 pub use engine::{EngineConfig, PdfEngine, PdfEvent};
+pub use epub::EpubRasterizer;
+pub use formats::{is_supported, MultiRasterizer, SUPPORTED_EXTENSIONS};
 pub use mips::build_mip_chain;
 #[cfg(feature = "pdfium")]
 pub use pdfium_backend::PdfiumRasterizer;

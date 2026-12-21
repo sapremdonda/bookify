@@ -19,3 +19,7 @@ parking_lot.workspace = true
 lru.workspace = true
 thiserror.workspace = true
 log.workspace = true
+zip.workspace = true
+image.workspace = true
+ab_glyph.workspace = true
+roxmltree.workspace = true

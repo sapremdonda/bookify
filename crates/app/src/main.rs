@@ -72,7 +72,8 @@ fn main() -> Result<()> {
         open.get_or_insert_with(|| PathBuf::from("Demo Book.pdf"));
         pdf_loader::DemoRasterizer::factory(160)
     } else {
-        pdf_loader::PdfiumRasterizer::factory(pdfium_dir)
+        // PDFs through PDFium; EPUB and CBZ are read by Bookify itself.
+        pdf_loader::MultiRasterizer::factory(pdf_loader::PdfiumRasterizer::factory(pdfium_dir))
     };
 
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;

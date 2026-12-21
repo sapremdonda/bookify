@@ -80,6 +80,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "pdfopenwith"; Description: "Add Bookify to the ""Open with"" menu for PDF files"; GroupDescription: "File associations:"
+Name: "ebookopenwith"; Description: "Add Bookify to the ""Open with"" menu for EPUB e-books and CBZ comics"; GroupDescription: "File associations:"
 
 [Files]
 Source: "{#PayloadDir}\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
@@ -100,6 +101,18 @@ Root: HKA; Subkey: "Software\Classes\Bookify.pdf\DefaultIcon"; ValueType: string
 Root: HKA; Subkey: "Software\Classes\Bookify.pdf\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExe}"" ""%1"""; Tasks: pdfopenwith
 Root: HKA; Subkey: "Software\Classes\.pdf\OpenWithProgids"; ValueType: string; ValueName: "Bookify.pdf"; ValueData: ""; Flags: uninsdeletevalue; Tasks: pdfopenwith
 Root: HKA; Subkey: "Software\Classes\Applications\{#AppExe}\SupportedTypes"; ValueType: string; ValueName: ".pdf"; ValueData: ""; Flags: uninsdeletekey; Tasks: pdfopenwith
+; "Open with" entry for .epub.
+Root: HKA; Subkey: "Software\Classes\Bookify.epub"; ValueType: string; ValueName: ""; ValueData: "EPUB e-book (Bookify)"; Flags: uninsdeletekey; Tasks: ebookopenwith
+Root: HKA; Subkey: "Software\Classes\Bookify.epub\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#AppExe},0"; Tasks: ebookopenwith
+Root: HKA; Subkey: "Software\Classes\Bookify.epub\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExe}"" ""%1"""; Tasks: ebookopenwith
+Root: HKA; Subkey: "Software\Classes\.epub\OpenWithProgids"; ValueType: string; ValueName: "Bookify.epub"; ValueData: ""; Flags: uninsdeletevalue; Tasks: ebookopenwith
+Root: HKA; Subkey: "Software\Classes\Applications\{#AppExe}\SupportedTypes"; ValueType: string; ValueName: ".epub"; ValueData: ""; Flags: uninsdeletekey; Tasks: ebookopenwith
+; "Open with" entry for .cbz.
+Root: HKA; Subkey: "Software\Classes\Bookify.cbz"; ValueType: string; ValueName: ""; ValueData: "Comic archive (Bookify)"; Flags: uninsdeletekey; Tasks: ebookopenwith
+Root: HKA; Subkey: "Software\Classes\Bookify.cbz\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#AppExe},0"; Tasks: ebookopenwith
+Root: HKA; Subkey: "Software\Classes\Bookify.cbz\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExe}"" ""%1"""; Tasks: ebookopenwith
+Root: HKA; Subkey: "Software\Classes\.cbz\OpenWithProgids"; ValueType: string; ValueName: "Bookify.cbz"; ValueData: ""; Flags: uninsdeletevalue; Tasks: ebookopenwith
+Root: HKA; Subkey: "Software\Classes\Applications\{#AppExe}\SupportedTypes"; ValueType: string; ValueName: ".cbz"; ValueData: ""; Flags: uninsdeletekey; Tasks: ebookopenwith
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent

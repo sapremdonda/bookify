@@ -315,8 +315,14 @@ impl App {
 
     fn pick_file(&mut self) {
         let mut dialog = rfd::FileDialog::new()
+            .add_filter(
+                "Books (PDF, EPUB, comics)",
+                &pdf_loader::SUPPORTED_EXTENSIONS,
+            )
             .add_filter("PDF documents", &["pdf"])
-            .set_title("Open a PDF");
+            .add_filter("EPUB e-books", &["epub"])
+            .add_filter("Comic archives", &["cbz"])
+            .set_title("Open a book");
         if let Some(dir) = self
             .reader
             .as_ref()
@@ -1657,10 +1663,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::DroppedFile(path) => {
-                if path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
-                {
+                if pdf_loader::is_supported(&path) {
                     self.open_book(&path);
                 }
             }

@@ -464,7 +464,7 @@ impl Hud {
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .button("📂 Open…")
-                            .on_hover_text("Open a PDF (Ctrl+O)")
+                            .on_hover_text("Open a PDF, EPUB or CBZ comic (Ctrl+O)")
                             .clicked()
                         {
                             actions.push(HudAction::OpenFileDialog);
@@ -678,7 +678,9 @@ impl Hud {
 
     fn contents(ui: &mut Ui, book: &BookView<'_>, actions: &mut Vec<HudAction>) {
         if book.toc.is_empty() {
-            ui.weak("This PDF has no outline. Use the page slider or the page box below.");
+            ui.weak(
+                "This book has no table of contents. Use the page slider or the page box below.",
+            );
             return;
         }
         let current = book.primary_page();
@@ -813,7 +815,7 @@ impl Hud {
             .frame(overlay_frame(model.night))
             .open(&mut open)
             .show(ctx, |ui| {
-                if ui.button("📂 Open a PDF from disk…").clicked() {
+                if ui.button("📂 Open a book from disk…").clicked() {
                     actions.push(HudAction::OpenFileDialog);
                 }
                 ui.separator();
@@ -902,7 +904,7 @@ impl Hud {
                             ("Ctrl + ,", "settings"),
                             ("Tab / Shift+Tab", "move between controls"),
                             ("H", "hide / show HUD"),
-                            ("Ctrl+O", "open PDF"),
+                            ("Ctrl+O", "open a book"),
                             ("F11", "fullscreen"),
                         ] {
                             ui.label(RichText::new(k).monospace());

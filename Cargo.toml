@@ -58,6 +58,9 @@ rustls       = { version = "0.23.48", default-features = false, features = ["rin
 keyring-core = "1.1.0"
 windows-native-keyring-store = "1.1.0"
 zip          = { version = "9.10.0", default-features = false, features = ["deflate"] }
+image        = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
+ab_glyph     = "0.2.33"
+roxmltree    = "0.21.3"
 sha2         = "0.11.3"
 self-replace = "1.5.1"
 serde        = { version = "1.0.230", features = ["derive"] }

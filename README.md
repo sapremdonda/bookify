@@ -1,6 +1,6 @@
 # Bookify
 
-Bookify is a local-first desktop reader for Windows that opens PDFs as a 3D book, lying open on a desk in a small study bedroom. Pages bend and turn as you drag them, click them, scroll or press the arrow keys. You can lean back and look around the room, watch the sky and weather through the window, and switch the desk lamp and ceiling light. It is written in Rust (wgpu, winit, egui, PDFium and SQLite) and runs fully offline. Reading progress, bookmarks, per-page notes and room settings are stored in a SQLite file on your machine.
+Bookify is a local-first desktop reader for Windows that opens PDFs, EPUB e-books and CBZ comics as a 3D book, lying open on a desk in a small study bedroom. Pages bend and turn as you drag them, click them, scroll or press the arrow keys. You can lean back and look around the room, watch the sky and weather through the window, and switch the desk lamp and ceiling light. It is written in Rust (wgpu, winit, egui, PDFium and SQLite) and runs fully offline. Reading progress, bookmarks, per-page notes and room settings are stored in a SQLite file on your machine.
 
 ![Reading view with the contents sidebar](docs/img/reader.jpg)
 
@@ -173,6 +173,9 @@ glam              = { version = "0.34.3", features = ["bytemuck"] }
 bytemuck          = { version = "1.25.2", features = ["derive"] }
 rfd               = "0.18.0"
 docx-rs           = "0.4.22"                # Word export
+image             = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
+ab_glyph          = "0.2.33"                # EPUB typesetting
+roxmltree         = "0.21.3"                # EPUB package files
 ureq              = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "platform-verifier", "gzip"] }
 rustls            = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 zip               = { version = "9.10.0", default-features = false, features = ["deflate"] }
@@ -212,7 +215,7 @@ env_logger        = "0.11.13"
 | `M` | Mute or unmute sound |
 | `Ctrl` + `,` | Settings (graphics quality, liquid glass, accessibility) |
 | `H` | Hide or show the HUD |
-| `Ctrl+O` | Open a PDF |
+| `Ctrl+O` | Open a book (PDF, EPUB or CBZ) |
 | `Ctrl+F` | Search the book (`Enter` / `Shift+Enter`: next / previous match) |
 | `Ctrl+H`, or hold `Shift` and drag | Highlighter: drag over text to highlight it |
 | `T` | Focus timer |
@@ -221,6 +224,14 @@ env_logger        = "0.11.13"
 | `F11`, `Esc` | Fullscreen; close panels |
 
 The HUD has a top bar (open, shelf, contents and notes, bookmark, room, lamp, look around, zoom, help) and a bottom navigator (first/previous/next/last, page slider, *go to page* box). The **Reading tools** window has four tabs: the PDF outline (TOC), your bookmarks, your highlights, and a note editor for each visible page plus a list of all notes. The **Shelf** lists recently opened books with their progress. The **🏠 Room** panel sets the time of day (follow your computer's clock, or pick an hour), the weather, the desk lamp and ceiling light brightness, and "night paper" (warmer, softer pages for reading in the dark).
+
+### Book formats
+
+* **PDF** pages are drawn by PDFium.
+* **EPUB** (2 and 3) books are typeset by Bookify itself as paperback-style pages: justified text in the Literata typeface, chapter headings, italics and bold, quotes, lists, verse line breaks, pictures, a page number on every page and the book's own table of contents. Search, highlights, flashcards and read-aloud work as they do for PDFs. Publisher styling (CSS) isn't applied, and DRM-protected books can't be opened.
+* **CBZ** comics: each picture in the archive is a page, in natural name order (`2.jpg` before `10.jpg`). JPEG, PNG, GIF, WebP and BMP are supported. Comics have no text to search.
+
+The installer can add Bookify to the "Open with" menu for each type without taking over your default apps. You can also drop a file on the window.
 
 ### Search, highlights and notes
 
@@ -293,11 +304,13 @@ The schema is versioned with `PRAGMA user_version` (append to `MIGRATIONS` in `l
 ## Development
 
 ```bash
-cargo test --workspace                 # 65 unit tests: spreads, SQLite, cache, mips, engine, curl, turn FSM, camera, room, environment, sound, HUD, updater
+cargo test --workspace                 # 96 unit tests: spreads, SQLite, study, cache, mips, engine, EPUB/CBZ, typesetter, text, curl, turn FSM, camera, room, environment, sound, HUD, updater
 cargo clippy --workspace --all-targets
 
 # PDF pipeline without a GPU: prints metadata + outline, writes page.ppm
 cargo run -p pdf_loader --example rasterize -- book.pdf 10 page.ppm
+# EPUB / CBZ without the app: prints the contents, writes pages as PNG
+cargo run -p pdf_loader --example render_book -- book.epub out_dir 0 1 2
 
 # Renderer without a window: renders 10 views of the room and book (times, weather, lights) to PPM
 cargo run -p render_3d --example snapshot -- out_dir
@@ -331,4 +344,5 @@ Unless you explicitly state otherwise, any contribution intentionally submitted 
 ### Third-party components
 
 * **PDFium** (shipped as `pdfium.dll` in the release zip) is licensed under BSD-3-Clause / Apache-2.0. Its license text is included in the zip as `PDFIUM-LICENSE.txt`.
+* **Literata** (the EPUB typeface, `assets/fonts/Literata.ttf`, built into the exe) is © The Literata Project Authors, licensed under the SIL Open Font License 1.1: [`assets/fonts/OFL-Literata.txt`](assets/fonts/OFL-Literata.txt).
 * Rust crate dependencies keep their own licenses (mostly MIT and/or Apache-2.0); see `Cargo.lock` for the full list.
