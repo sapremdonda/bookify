@@ -8,11 +8,15 @@
 //! * [`room`]: the study bedroom around the desk (furniture, window, lights).
 //! * [`texture_cache`]: LRU of page textures (with mipmaps) resident on the GPU.
 //! * [`renderer`]: pipeline, buffers and the per-frame draw.
+//! * [`post`]: compositor: scene → window (scaled), blur pyramid and liquid-glass panels.
+//! * [`quality`]: Low/Medium/High levels and the Auto governor.
 
 pub mod camera;
 pub mod environment;
 pub mod geometry;
 pub mod page_turn;
+pub mod post;
+pub mod quality;
 pub mod renderer;
 pub mod room;
 pub mod texture_cache;
@@ -21,6 +25,8 @@ pub use camera::{Camera, CameraMode};
 pub use environment::{EnvParams, EnvSettings, Environment, Weather};
 pub use geometry::{BookGeometry, CurlParams, Side, TurnDir};
 pub use page_turn::{ActiveTurn, PageTurner, TurnSettled};
+pub use post::{Compositor, GlassMode, GlassPanel};
+pub use quality::{GpuClass, QualityGovernor, QualityLevel, QualitySetting};
 pub use renderer::{BookRenderer, BookScene, PageSlot, TurningSheet};
 pub use room::RoomLayout;
 pub use texture_cache::TextureCache;

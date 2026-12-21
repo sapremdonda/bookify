@@ -209,6 +209,7 @@ env_logger        = "0.11.13"
 | `L` / `C` | Desk lamp / ceiling light on or off |
 | `W` | Next weather (clear, cloudy, rain, storm, snow, fog) |
 | `M` | Mute or unmute sound |
+| `Ctrl` + `,` | Settings (graphics quality, liquid glass, accessibility) |
 | `H` | Hide or show the HUD |
 | `Ctrl+O` | Open a PDF |
 | `F11`, `Esc` | Fullscreen; close panels |
@@ -223,6 +224,19 @@ The book sits on a desk in front of a window. Behind you are a bed, a bookshelf 
 * **Sunlight** only enters where the window opening allows. The frame and its bars cast a moving patch of light across the desk, floor and walls through the day.
 * **Lighting:** the desk lamp is a spotlight aimed at the book; the ceiling light lights the whole room.
 * **Exposure** adapts to the light on the page, so it stays readable in bright sun and by lamplight at night.
+
+### Settings, liquid glass and accessibility
+
+**⚙ Settings** (or `Ctrl+,`) has three sections:
+
+* **Graphics quality:** *Auto* (the default), *Low*, *Medium* or *High*. Auto starts from your graphics card's type (dedicated → High, built-in → Medium, software rendering → Low) and steps down by itself if frames stay slow.
+  * *Low* turns off anti-aliasing, renders at 75 % resolution, caps the frame rate at 30 fps and uses simpler effects, for older or weak PCs.
+* **Liquid glass:** translucent glass panels over the 3D scene.
+  * *Auto* adapts to the quality level: a light tint at Low (no blur, nearly free), frosted at Medium (blur computed at ¼ resolution), and frosted with liquid refraction at the rim at High.
+  * *Always full* forces the High look at every quality level. *Off* gives plain solid panels.
+* **Accessibility:** UI size from 80 % to 200 %, and a high-contrast mode (solid panels, stronger text and outlines). Keyboard navigation uses Tab / Shift+Tab, Space or Enter and Esc.
+
+Bookify also remembers its window size and position, as long as the window still fits on a connected screen.
 
 ### Sound
 

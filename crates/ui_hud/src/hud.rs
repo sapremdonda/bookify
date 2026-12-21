@@ -104,6 +104,35 @@ impl Default for SoundView {
     }
 }
 
+/// Settings shown in the ⚙ window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SettingsView<'a> {
+    /// 0 Auto, 1 Low, 2 Medium, 3 High.
+    pub quality: usize,
+    /// Level Auto is currently using, e.g. "Medium".
+    pub auto_level: &'a str,
+    /// 0 Off, 1 Auto (follows quality), 2 Always full.
+    pub glass: usize,
+    /// UI size multiplier (1.0 = 100 %).
+    pub ui_scale: f32,
+    pub high_contrast: bool,
+    /// Average frame time while animating, for the readout.
+    pub frame_ms: f32,
+}
+
+impl Default for SettingsView<'_> {
+    fn default() -> Self {
+        Self {
+            quality: 0,
+            auto_level: "Medium",
+            glass: 1,
+            ui_scale: 1.0,
+            high_contrast: false,
+            frame_ms: 16.7,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct HudModel<'a> {
     pub book: Option<BookView<'a>>,
@@ -120,6 +149,9 @@ pub struct HudModel<'a> {
     pub sky_hour: f32,
     pub look_around: bool,
     pub sound: SoundView,
+    pub settings: SettingsView<'a>,
+    /// Liquid glass is active this frame (panels draw transparent).
+    pub glass_active: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -144,6 +176,12 @@ pub enum HudAction {
     /// Sound on/off (M).
     ToggleMute,
     SetVolume(f32),
+    /// 0 Auto, 1 Low, 2 Medium, 3 High.
+    SetQuality(usize),
+    /// 0 Off, 1 Auto, 2 Always full.
+    SetGlass(usize),
+    SetUiScale(f32),
+    SetHighContrast(bool),
     ToggleLookAround,
     DismissStatus,
     /// Relaunch now so the staged update is installed.
@@ -176,18 +214,49 @@ pub struct Hud {
     note_dirty: bool,
     token_input: String,
     pub room_open: bool,
+    pub settings_open: bool,
+    contrast_applied: bool,
+    /// Screen rectangles of this frame's panels (points), for the glass renderer.
+    pub panel_rects: Vec<egui::Rect>,
 }
 
+/// How panels are drawn this frame (set once at the start of [`Hud::ui`]).
+#[derive(Debug, Clone, Copy, Default)]
+struct Look {
+    /// Liquid glass is drawn behind panels by the renderer: panels are transparent.
+    glass: bool,
+    high_contrast: bool,
+}
+
+thread_local! {
+    static LOOK: std::cell::Cell<Look> = std::cell::Cell::new(Look::default());
+}
+
+/// Corner radius of every HUD panel (points); the glass renderer uses the same value.
+pub const PANEL_RADIUS: f32 = 14.0;
+
 fn overlay_frame(night: bool) -> Frame {
+    let look = LOOK.with(|l| l.get());
+    let frame = Frame::new()
+        .corner_radius(CornerRadius::same(PANEL_RADIUS as u8))
+        .inner_margin(Margin::symmetric(12, 8));
+    if look.high_contrast {
+        let (fill, line) = if night {
+            (Color32::BLACK, Color32::WHITE)
+        } else {
+            (Color32::WHITE, Color32::BLACK)
+        };
+        return frame.fill(fill).stroke(egui::Stroke::new(2.0, line));
+    }
+    if look.glass {
+        return frame.fill(Color32::TRANSPARENT);
+    }
     let fill = if night {
         Color32::from_rgba_unmultiplied(18, 16, 14, 225)
     } else {
         Color32::from_rgba_unmultiplied(250, 246, 238, 235)
     };
-    Frame::new()
-        .fill(fill)
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(12, 8))
+    frame.fill(fill)
 }
 
 impl Hud {
@@ -219,6 +288,38 @@ impl Hud {
         } else {
             egui::Theme::Light
         });
+
+        self.panel_rects.clear();
+        LOOK.with(|l| {
+            l.set(Look {
+                glass: model.glass_active && !model.settings.high_contrast,
+                high_contrast: model.settings.high_contrast,
+            })
+        });
+        // The active window's title strip: a faint tint over glass, egui's default otherwise.
+        let glass = model.glass_active && !model.settings.high_contrast;
+        for (theme, dark) in [(egui::Theme::Light, false), (egui::Theme::Dark, true)] {
+            let default = if dark {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            };
+            let fill = match (glass, dark) {
+                (true, false) => Color32::from_rgba_unmultiplied(255, 255, 255, 46),
+                (true, true) => Color32::from_rgba_unmultiplied(0, 0, 0, 56),
+                (false, _) => default.widgets.open.weak_bg_fill,
+            };
+            ctx.style_mut_of(theme, |s| s.visuals.widgets.open.weak_bg_fill = fill);
+        }
+        if model.settings.high_contrast {
+            apply_high_contrast(&ctx, model.night);
+            self.contrast_applied = true;
+        } else if self.contrast_applied {
+            // Back to egui's normal look.
+            ctx.style_mut_of(egui::Theme::Dark, |s| s.visuals = egui::Visuals::dark());
+            ctx.style_mut_of(egui::Theme::Light, |s| s.visuals = egui::Visuals::light());
+            self.contrast_applied = false;
+        }
 
         if let Some(msg) = model.status {
             egui::Area::new(egui::Id::unique("hud_status"))
@@ -258,6 +359,21 @@ impl Hud {
         if self.room_open {
             self.room_panel(&ctx, model, &mut actions);
         }
+        if self.settings_open {
+            self.settings_panel(&ctx, model, &mut actions);
+        }
+        // Every visible HUD panel (areas and windows live on the "middle" layer order;
+        // tooltips and menus are skipped) gets a glass slab behind it.
+        self.panel_rects = ctx.memory(|m| {
+            let mut ids: Vec<egui::LayerId> = m
+                .areas()
+                .visible_layer_ids()
+                .into_iter()
+                .filter(|l| l.order == egui::Order::Middle)
+                .collect();
+            ids.sort_by_key(|l| l.id.value());
+            ids.into_iter().filter_map(|l| m.area_rect(l.id)).collect()
+        });
         actions
     }
 
@@ -336,6 +452,7 @@ impl Hud {
                         {
                             actions.push(HudAction::ToggleMute);
                         }
+                        ui.toggle_value(&mut self.settings_open, "⚙").on_hover_text("Settings: graphics, liquid glass, accessibility (Ctrl+,)");
                         ui.toggle_value(&mut self.help_open, "❓")
                             .on_hover_text("Controls, version and updates");
                         if model.update.ready {
@@ -685,6 +802,8 @@ impl Hud {
                             ("L / C", "desk lamp / ceiling light"),
                             ("W", "change the weather"),
                             ("M", "mute / unmute sound"),
+                            ("Ctrl + ,", "settings"),
+                            ("Tab / Shift+Tab", "move between controls"),
                             ("H", "hide / show HUD"),
                             ("Ctrl+O", "open PDF"),
                             ("F11", "fullscreen"),
@@ -704,7 +823,109 @@ impl Hud {
     }
 }
 
+/// Stronger text, thicker outlines and no transparency for readability.
+fn apply_high_contrast(ctx: &egui::Context, night: bool) {
+    let theme = if night {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    };
+    ctx.style_mut_of(theme, |style| {
+        let v = &mut style.visuals;
+        let (fg, bg) = if night {
+            (Color32::WHITE, Color32::BLACK)
+        } else {
+            (Color32::BLACK, Color32::WHITE)
+        };
+        v.override_text_color = Some(fg);
+        v.window_fill = bg;
+        v.panel_fill = bg;
+        v.extreme_bg_color = bg;
+        v.selection.bg_fill = if night {
+            Color32::from_rgb(255, 210, 0)
+        } else {
+            Color32::from_rgb(0, 60, 200)
+        };
+        v.selection.stroke = egui::Stroke::new(
+            2.0,
+            if night {
+                Color32::BLACK
+            } else {
+                Color32::WHITE
+            },
+        );
+        for w in [
+            &mut v.widgets.noninteractive,
+            &mut v.widgets.inactive,
+            &mut v.widgets.hovered,
+            &mut v.widgets.active,
+            &mut v.widgets.open,
+        ] {
+            w.fg_stroke = egui::Stroke::new(1.5, fg);
+            w.bg_stroke = egui::Stroke::new(1.5, fg);
+        }
+        v.widgets.inactive.bg_fill = bg;
+        v.widgets.inactive.weak_bg_fill = bg;
+    });
+}
+
 impl Hud {
+    fn settings_panel(
+        &mut self,
+        ctx: &egui::Context,
+        model: &HudModel<'_>,
+        actions: &mut Vec<HudAction>,
+    ) {
+        let st = model.settings;
+        let mut open = self.settings_open;
+        egui::Window::new("⚙ Settings")
+            .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-10.0, -70.0))
+            .default_width(320.0)
+            .collapsible(false)
+            .resizable(false)
+            .frame(overlay_frame(model.night))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(RichText::new("Graphics").strong());
+                let mut q = st.quality;
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut q, 0, format!("Auto ({})", st.auto_level))
+                        .on_hover_text("Chooses for your graphics card and steps down if frames get slow");
+                    ui.selectable_value(&mut q, 1, "Low").on_hover_text("For older or weak PCs: no anti-aliasing, 75 % resolution, 30 fps, simple effects");
+                    ui.selectable_value(&mut q, 2, "Medium");
+                    ui.selectable_value(&mut q, 3, "High");
+                });
+                if q != st.quality {
+                    actions.push(HudAction::SetQuality(q));
+                }
+                ui.weak(format!("{:.1} ms per frame while animating", st.frame_ms));
+                ui.add_space(6.0);
+                ui.label(RichText::new("Liquid glass").strong());
+                let mut gl = st.glass;
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut gl, 0, "Off").on_hover_text("Plain solid panels: the fastest option");
+                    ui.selectable_value(&mut gl, 1, "Auto").on_hover_text("Glass that adapts to the graphics quality: tinted at Low, frosted at Medium, liquid at High");
+                    ui.selectable_value(&mut gl, 2, "Always full").on_hover_text("Frosted, refractive glass at every quality level");
+                });
+                if gl != st.glass {
+                    actions.push(HudAction::SetGlass(gl));
+                }
+                ui.separator();
+                ui.label(RichText::new("Accessibility").strong());
+                let mut scale = st.ui_scale;
+                let r = ui.add(egui::Slider::new(&mut scale, 0.8..=2.0).text("UI size").custom_formatter(|v, _| format!("{:.0} %", v * 100.0)));
+                if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                    actions.push(HudAction::SetUiScale(scale));
+                }
+                let mut hc = st.high_contrast;
+                if ui.checkbox(&mut hc, "High contrast").on_hover_text("Solid panels, stronger text and outlines (turns glass off)").changed() {
+                    actions.push(HudAction::SetHighContrast(hc));
+                }
+                ui.weak("Keyboard: Tab / Shift+Tab move between controls, Space or Enter activates, Esc closes panels. Ctrl+, opens these settings.");
+            });
+        self.settings_open = open;
+    }
+
     fn room_panel(
         &mut self,
         ctx: &egui::Context,
@@ -897,6 +1118,8 @@ mod tests {
             sky_hour: 13.5,
             look_around: false,
             sound: SoundView::default(),
+            settings: SettingsView::default(),
+            glass_active: true,
         };
         assert!(run(&mut hud, &model).is_empty());
         assert!(hud.shelf_open);
@@ -908,6 +1131,7 @@ mod tests {
         hud.sidebar_open = true;
         hud.help_open = true;
         hud.room_open = true;
+        hud.settings_open = true;
         let toc = [TocItem {
             title: "Intro".into(),
             page: Some(0),
@@ -954,10 +1178,20 @@ mod tests {
                     muted: true,
                     volume: 0.5,
                 },
+                settings: SettingsView {
+                    high_contrast: true,
+                    ..Default::default()
+                },
+                glass_active: false,
             };
             run(&mut hud, &model);
         }
         assert_eq!(hud.note_page, Some(3));
+        assert!(
+            hud.panel_rects.len() >= 5,
+            "panels reported for the glass: {}",
+            hud.panel_rects.len()
+        );
         assert_eq!(hud.note_text, "remember this");
     }
 }

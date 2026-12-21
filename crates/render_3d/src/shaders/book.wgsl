@@ -22,7 +22,7 @@ struct Globals {
     ambient: vec4<f32>,       // rgb, w gutter AO strength
     window_light: vec4<f32>,  // rgb skylight through the window
     window_rect: vec4<f32>,   // x0, x1, z0, z1
-    window_misc: vec4<f32>,   // x glass plane y, y exposure
+    window_misc: vec4<f32>,   // x glass plane y, y exposure, z detail (0 basic, 1 normal, 2 full)
     lamp_pos: vec4<f32>,      // xyz, w intensity
     lamp_color: vec4<f32>,    // rgb, w range
     lamp_dir: vec4<f32>,      // xyz, w cos(cone)
@@ -95,7 +95,9 @@ fn fbm(p: vec2<f32>) -> f32 {
     var v = 0.0;
     var a = 0.5;
     var q = p;
-    for (var i = 0; i < 5; i++) {
+    // Fewer octaves at lower quality levels.
+    let octaves = 3 + i32(g.window_misc.z);
+    for (var i = 0; i < octaves; i++) {
         v += a * value_noise(q);
         q = q * 2.03 + vec2<f32>(17.1, 9.2);
         a *= 0.5;
@@ -243,7 +245,8 @@ fn precipitation(gp: vec2<f32>, d: vec3<f32>, t: f32) -> vec3<f32> {
     let rain = g.weather.x;
     let snow = g.weather.y;
     let light_lvl = luminance(g.sky_horizon.rgb) + 0.05 + g.sun_color.w;
-    for (var k = 0; k < 3; k++) {
+    let layers = 1 + i32(g.window_misc.z);
+    for (var k = 0; k < layers; k++) {
         let depth = 1.0 + f32(k) * 1.7;
         let p = gp * (6.0 / depth) + d.xz * depth * 0.4;
         if (rain > 0.0) {
@@ -269,7 +272,7 @@ fn precipitation(gp: vec2<f32>, d: vec3<f32>, t: f32) -> vec3<f32> {
 // Raindrops sitting on / running down the glass.
 fn glass_drops(gp: vec2<f32>, t: f32) -> f32 {
     let rain = g.weather.x;
-    if (rain <= 0.0) {
+    if (rain <= 0.0 || g.window_misc.z < 0.5) {
         return 0.0;
     }
     let q = gp * vec2<f32>(9.0, 6.0);
@@ -347,7 +350,9 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
             var c = select(back_c.rgb * obj.params.z, front_c.rgb, is_front);
             c = mix(vec3<f32>(0.5), c, g.paper_tint.w) + (1.0 - g.paper_tint.w) * 0.25;
             base = c * g.paper_tint.rgb;
-            base *= 0.985 + 0.03 * value_noise(in.uv * vec2<f32>(380.0, 520.0));
+            if (g.window_misc.z > 0.5) {
+                base *= 0.985 + 0.03 * value_noise(in.uv * vec2<f32>(380.0, 520.0));
+            }
             let spine_d = length(vec2<f32>(w.x, w.z * 0.5));
             occlusion = mix(1.0 - g.ambient.w, 1.0, smoothstep(0.0, 0.14 * page_w, spine_d));
             occlusion *= mix(0.93, 1.0, smoothstep(0.0, 0.03, page_w - abs(w.x)));

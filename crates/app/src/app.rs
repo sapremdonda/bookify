@@ -8,8 +8,8 @@ use book_state::Library;
 use glam::Vec2;
 use pdf_loader::{EngineConfig, PdfEngine, PdfEvent, RasterizerFactory};
 use render_3d::{
-    BookGeometry, BookRenderer, BookScene, Camera, CameraMode, EnvSettings, Environment, PageSlot,
-    RoomLayout, TurnDir,
+    BookGeometry, BookRenderer, BookScene, Camera, CameraMode, Compositor, EnvSettings,
+    Environment, GlassPanel, GpuClass, PageSlot, QualityGovernor, RoomLayout, TurnDir,
 };
 use ui_hud::{BookView, Hud, HudAction, HudModel, RecentEntry, SoundView, UpdateView};
 use winit::application::ApplicationHandler;
@@ -53,6 +53,8 @@ struct Graphics {
     egui_renderer: egui_wgpu::Renderer,
     /// egui texture updates not yet applied (kept across skipped frames, e.g. minimised).
     egui_textures: egui::TexturesDelta,
+    compositor: Compositor,
+    governor: QualityGovernor,
 }
 
 #[derive(Default)]
@@ -93,6 +95,11 @@ pub struct App {
     loading_pages: usize,
     frame_ms: f32,
     frames_presented: u64,
+    prefs: crate::prefs::Prefs,
+    /// Earliest time for the next frame when the quality level caps the frame rate.
+    next_frame_at: Option<Instant>,
+    /// The previous frame was drawn because something was animating (for frame timing).
+    animating_last_frame: bool,
     updates: UpdateState,
     audio: audio::Audio,
     page_sounds: crate::sounds::PageSounds,
@@ -126,6 +133,7 @@ impl App {
         log::info!("library: {}", db_path.display());
 
         let room = RoomLayout::new(&BookGeometry::new(0.75, 60, 0.5));
+        let prefs = crate::prefs::Prefs::load(&library);
         let (volume, muted) = crate::sounds::load_settings(&library);
         let audio = if options.sound {
             audio::Audio::start(volume, muted, Some(crate::paths::data_dir().join("sounds")))
@@ -158,6 +166,9 @@ impl App {
             loading_pages: 0,
             frame_ms: 0.0,
             frames_presented: 0,
+            prefs,
+            next_frame_at: None,
+            animating_last_frame: false,
             updates,
             audio,
             page_sounds: Default::default(),
@@ -191,6 +202,31 @@ impl App {
             g.window.set_title("Bookify");
         }
         self.hud.shelf_open = true;
+    }
+
+    fn save_window_placement(&self) {
+        let Some(g) = &self.gfx else { return };
+        let w = &g.window;
+        let maximized = w.is_maximized();
+        // When maximised, keep the previous normal placement so un-maximising works.
+        if maximized {
+            if let Some(mut p) = crate::prefs::WindowPlacement::load(&self.library) {
+                p.maximized = true;
+                p.save(&self.library);
+                return;
+            }
+        }
+        if let Ok(pos) = w.outer_position() {
+            let size = w.inner_size();
+            crate::prefs::WindowPlacement {
+                x: pos.x,
+                y: pos.y,
+                width: size.width,
+                height: size.height,
+                maximized,
+            }
+            .save(&self.library);
+        }
     }
 
     fn save_progress(&self) {
@@ -362,6 +398,28 @@ impl App {
                 self.audio.set_muted(m);
                 crate::sounds::save_settings(&self.library, &self.audio);
             }
+            HudAction::SetQuality(i) => {
+                self.prefs.set_quality_index(i);
+                if let Some(g) = &mut self.gfx {
+                    g.governor.set_setting(self.prefs.quality);
+                }
+                self.prefs.save(&self.library);
+            }
+            HudAction::SetGlass(i) => {
+                self.prefs.glass = i.min(2);
+                self.prefs.save(&self.library);
+            }
+            HudAction::SetUiScale(v) => {
+                self.prefs.ui_scale = v.clamp(0.8, 2.0);
+                if let Some(g) = &self.gfx {
+                    g.egui_ctx.set_zoom_factor(self.prefs.ui_scale);
+                }
+                self.prefs.save(&self.library);
+            }
+            HudAction::SetHighContrast(on) => {
+                self.prefs.high_contrast = on;
+                self.prefs.save(&self.library);
+            }
             HudAction::SetVolume(v) => {
                 self.audio.set_volume(v);
                 crate::sounds::save_settings(&self.library, &self.audio);
@@ -451,6 +509,7 @@ impl App {
                 "w" | "W" => self.update_room(|s| s.weather = s.weather.next()),
                 "v" | "V" => self.camera.toggle_look_around(),
                 "m" | "M" => self.apply(HudAction::ToggleMute),
+                "," if ctrl => self.hud.settings_open = !self.hud.settings_open,
                 "h" | "H" => self.hud.visible = !self.hud.visible,
                 "0" => self.camera.reset(),
                 "+" | "=" => self.apply(HudAction::Zoom(0.8)),
@@ -577,8 +636,20 @@ impl App {
 
     fn redraw(&mut self) {
         let now = Instant::now();
-        let dt = (now - self.last_frame).as_secs_f32().min(0.1);
+        let raw_dt = (now - self.last_frame).as_secs_f32();
+        let dt = raw_dt.min(0.1);
         self.last_frame = now;
+        // Only back-to-back frames (while animating) say anything about speed.
+        if self.animating_last_frame {
+            if let Some(g) = &mut self.gfx {
+                if let Some(level) = g.governor.record_frame(raw_dt) {
+                    log::info!(
+                        "frames are slow; lowering graphics quality to {}",
+                        level.label()
+                    );
+                }
+            }
+        }
         self.frame_ms = self.frame_ms * 0.9 + dt * 1000.0 * 0.1;
 
         self.handle_pdf_events();
@@ -647,10 +718,13 @@ impl App {
                 loading_pages: self.loading_pages,
             }
         });
+        let night = self.env.params().room_brightness() < 0.12;
+        let glass_mode = self.prefs.glass_mode(g.governor.level());
+        let auto_level = g.governor.level().label();
         let model = HudModel {
             book: book_view,
             recent: &self.recent,
-            night: self.env.params().room_brightness() < 0.12,
+            night,
             status: self.status.as_ref().map(|(s, _)| s.as_str()),
             diagnostics: &diagnostics,
             update: UpdateView {
@@ -670,6 +744,15 @@ impl App {
                 muted: self.audio.muted(),
                 volume: self.audio.volume(),
             },
+            settings: ui_hud::SettingsView {
+                quality: self.prefs.quality_index(),
+                auto_level,
+                glass: self.prefs.glass,
+                ui_scale: self.prefs.ui_scale,
+                high_contrast: self.prefs.high_contrast,
+                frame_ms: g.governor.average_frame_ms(),
+            },
+            glass_active: glass_mode != render_3d::GlassMode::Off,
         };
         let hud = &mut self.hud;
         let mut actions = Vec::new();
@@ -716,16 +799,45 @@ impl App {
                 right,
                 turning,
             };
+            // Quality level → anti-aliasing, shader detail and render scale.
+            let level = g.governor.level();
+            g.book.set_msaa(level.msaa());
+            g.book.set_detail(level.shader_detail());
+            let (target, target_size) =
+                g.compositor
+                    .scene_target(&g.gpu.device, (w, h), level.render_scale());
             g.book.render(
                 &g.gpu.device,
                 &g.gpu.queue,
                 &mut encoder,
-                &scene_view,
-                (w, h),
+                target,
+                target_size,
                 &scene,
             );
 
+            // Scene to the window, then liquid glass behind each HUD panel.
             let ppp = full_output.pixels_per_point;
+            let panels: Vec<GlassPanel> = self
+                .hud
+                .panel_rects
+                .iter()
+                .map(|r| GlassPanel {
+                    rect: [r.min.x * ppp, r.min.y * ppp, r.max.x * ppp, r.max.y * ppp],
+                    radius: ui_hud::PANEL_RADIUS * ppp,
+                    dark: night,
+                    opacity: 1.0,
+                })
+                .collect();
+            g.compositor.finish(
+                &g.gpu.device,
+                &g.gpu.queue,
+                &mut encoder,
+                &scene_view,
+                &panels,
+                glass_mode,
+                ppp,
+            );
+
             let jobs = g.egui_ctx.tessellate(full_output.shapes, ppp);
             let mut textures = std::mem::take(&mut g.egui_textures);
             for (id, deltas) in textures.set.drain() {
@@ -783,9 +895,15 @@ impl App {
             self.apply(a);
         }
 
-        if self.is_animating() || lighting_busy || egui_wants_repaint {
+        let animating = self.is_animating() || lighting_busy || egui_wants_repaint;
+        self.animating_last_frame = animating;
+        if animating {
             if let Some(g) = &self.gfx {
-                g.window.request_redraw();
+                match g.governor.level().frame_interval() {
+                    // Low quality caps the frame rate: wake up for the next frame later.
+                    Some(interval) => self.next_frame_at = Some(now + interval),
+                    None => g.window.request_redraw(),
+                }
             }
         }
     }
@@ -835,7 +953,24 @@ impl ApplicationHandler<UserEvent> for App {
         let monitor = event_loop
             .primary_monitor()
             .or_else(|| event_loop.available_monitors().next());
-        if let Some(m) = monitor {
+        let monitors: Vec<crate::prefs::MonitorRect> = event_loop
+            .available_monitors()
+            .map(|m| {
+                (
+                    (m.position().x, m.position().y),
+                    (m.size().width, m.size().height),
+                )
+            })
+            .collect();
+        let saved =
+            crate::prefs::WindowPlacement::load(&self.library).filter(|p| p.fits_on(&monitors));
+        if let Some(p) = saved {
+            // Where the window was last time (only if it still fits on a connected screen).
+            attrs = attrs
+                .with_inner_size(winit::dpi::PhysicalSize::new(p.width, p.height))
+                .with_position(winit::dpi::PhysicalPosition::new(p.x, p.y))
+                .with_maximized(p.maximized);
+        } else if let Some(m) = monitor {
             let (size, pos) = crate::window_size::fit(
                 (m.size().width, m.size().height),
                 (m.position().x, m.position().y),
@@ -879,7 +1014,22 @@ impl ApplicationHandler<UserEvent> for App {
             gpu.msaa_samples,
             512 << 20,
         );
+        let compositor = Compositor::new(&gpu.device, gpu.scene_format);
+        let gpu_class = match gpu.adapter_info.device_type {
+            wgpu::DeviceType::DiscreteGpu => GpuClass::Discrete,
+            wgpu::DeviceType::IntegratedGpu => GpuClass::Integrated,
+            wgpu::DeviceType::Cpu => GpuClass::Software,
+            _ => GpuClass::Unknown,
+        };
+        let governor = QualityGovernor::new(self.prefs.quality, gpu_class);
+        log::info!(
+            "graphics: {:?} GPU, quality {:?} → {}",
+            gpu_class,
+            self.prefs.quality,
+            governor.level().label()
+        );
         let egui_ctx = egui::Context::default();
+        egui_ctx.set_zoom_factor(self.prefs.ui_scale);
         let egui_state = egui_winit::State::new(
             egui_ctx.clone(),
             egui::ViewportId::ROOT,
@@ -905,6 +1055,8 @@ impl ApplicationHandler<UserEvent> for App {
             egui_state,
             egui_renderer,
             egui_textures: Default::default(),
+            compositor,
+            governor,
         });
         self.frame_camera();
         self.camera.snap();
@@ -942,6 +1094,7 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             WindowEvent::CloseRequested => {
                 self.save_progress();
+                self.save_window_placement();
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => {
@@ -994,6 +1147,18 @@ impl ApplicationHandler<UserEvent> for App {
         if self.exit_requested {
             event_loop.exit();
             return;
+        }
+        // Capped frame rate: wait until the next frame is due.
+        if let Some(at) = self.next_frame_at {
+            if Instant::now() >= at {
+                self.next_frame_at = None;
+                if let Some(g) = &self.gfx {
+                    g.window.request_redraw();
+                }
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(at));
+                return;
+            }
         }
         // Sleep until the next input / PDF result; animations re-request redraws themselves.
         event_loop.set_control_flow(ControlFlow::Wait);

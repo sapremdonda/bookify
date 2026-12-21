@@ -202,10 +202,12 @@ struct Targets {
     depth: wgpu::TextureView,
     msaa: Option<wgpu::TextureView>,
     size: (u32, u32),
+    samples: u32,
 }
 
 pub struct BookRenderer {
-    pipeline: wgpu::RenderPipeline,
+    /// (MSAA samples, pipeline) for each supported level.
+    pipelines: Vec<(u32, wgpu::RenderPipeline)>,
     globals_buf: wgpu::Buffer,
     globals_bg: wgpu::BindGroup,
     textures: TextureCache,
@@ -232,6 +234,7 @@ pub struct BookRenderer {
     scratch: Mesh,
     surface_format: wgpu::TextureFormat,
     sample_count: u32,
+    detail: f32,
     targets: Option<Targets>,
 }
 
@@ -337,7 +340,9 @@ impl BookRenderer {
             immediate_size: 0,
         });
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        // One pipeline per MSAA level we may switch to (quality settings change it live).
+        let make_pipeline = |samples: u32| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("book"),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
@@ -364,7 +369,7 @@ impl BookRenderer {
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
-            multisample: wgpu::MultisampleState { count: sample_count, ..Default::default() },
+            multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_main"),
@@ -377,7 +382,12 @@ impl BookRenderer {
             }),
             multiview_mask: None,
             cache: None,
-        });
+        })
+        };
+        let mut pipelines = vec![(1, make_pipeline(1))];
+        if sample_count > 1 {
+            pipelines.push((sample_count, make_pipeline(sample_count)));
+        }
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("page sampler"),
@@ -428,7 +438,7 @@ impl BookRenderer {
         let obj = |label| DrawObject::new(device, &object_layout, label);
         let mesh = |label| DynamicMesh::new(device, label);
         Self {
-            pipeline,
+            pipelines,
             globals_buf,
             globals_bg,
             textures: TextureCache::new(texture_layout, texture_budget_bytes),
@@ -460,8 +470,23 @@ impl BookRenderer {
             scratch: Mesh::default(),
             surface_format,
             sample_count,
+            detail: 2.0,
             targets: None,
         }
+    }
+
+    /// Switch anti-aliasing (1 = off). Falls back to off if the level isn't supported.
+    pub fn set_msaa(&mut self, samples: u32) {
+        self.sample_count = if self.pipelines.iter().any(|(n, _)| *n == samples) {
+            samples
+        } else {
+            1
+        };
+    }
+
+    /// Shader detail 0..2 (see `QualityLevel::shader_detail`).
+    pub fn set_detail(&mut self, detail: f32) {
+        self.detail = detail;
     }
 
     pub fn textures(&self) -> &TextureCache {
@@ -483,7 +508,11 @@ impl BookRenderer {
     }
 
     fn ensure_targets(&mut self, device: &wgpu::Device, size: (u32, u32)) {
-        if self.targets.as_ref().is_some_and(|t| t.size == size) {
+        if self
+            .targets
+            .as_ref()
+            .is_some_and(|t| t.size == size && t.samples == self.sample_count)
+        {
             return;
         }
         let tex = |label, format, samples| {
@@ -509,6 +538,7 @@ impl BookRenderer {
             msaa: (self.sample_count > 1)
                 .then(|| tex("msaa color", self.surface_format, self.sample_count)),
             size,
+            samples: self.sample_count,
         });
     }
 
@@ -582,7 +612,7 @@ impl BookRenderer {
             ambient: v4(e.ambient, 0.55),
             window_light: v4(e.window_light, 0.0),
             window_rect: [w.x0, w.x1, w.z0, w.z1],
-            window_misc: [w.y, exposure(e, r), 0.0, 0.0],
+            window_misc: [w.y, exposure(e, r), self.detail, 0.0],
             lamp_pos: v4(r.lamp_pos, e.lamp),
             lamp_color: v4(e.lamp_color, 4.5),
             lamp_dir: v4(r.lamp_dir, 0.55),
@@ -693,7 +723,13 @@ impl BookRenderer {
             multiview_mask: None,
         });
 
-        pass.set_pipeline(&self.pipeline);
+        let pipeline = self
+            .pipelines
+            .iter()
+            .find(|(n, _)| *n == self.sample_count)
+            .map(|(_, p)| p)
+            .unwrap_or(&self.pipelines[0].1);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.globals_bg, &[]);
 
         let tex = |slot: PageSlot| -> &wgpu::BindGroup {

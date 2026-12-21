@@ -12,6 +12,7 @@ mod app;
 mod gpu;
 mod logging;
 mod paths;
+mod prefs;
 mod reader;
 mod room_settings;
 mod sounds;
