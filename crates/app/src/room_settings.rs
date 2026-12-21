@@ -28,6 +28,7 @@ pub fn to_controls(s: &EnvSettings) -> RoomControls {
         ceiling_on: s.ceiling_on,
         ceiling: s.ceiling,
         night_paper: s.night_paper,
+        dark_ink: s.dark_ink,
     }
 }
 
@@ -41,6 +42,7 @@ pub fn from_controls(c: &RoomControls) -> EnvSettings {
         ceiling_on: c.ceiling_on,
         ceiling: c.ceiling,
         night_paper: c.night_paper,
+        dark_ink: c.dark_ink,
     }
 }
 
@@ -60,6 +62,7 @@ pub fn load(lib: &Library) -> EnvSettings {
         ceiling_on: b("ceiling_on", d.ceiling_on),
         ceiling: f("ceiling", d.ceiling),
         night_paper: b("night_paper", d.night_paper),
+        dark_ink: b("dark_ink", d.dark_ink),
     }
 }
 
@@ -74,6 +77,7 @@ pub fn save(lib: &Library, s: &EnvSettings) {
         ("ceiling_on", bit(s.ceiling_on).to_string()),
         ("ceiling", format!("{:.3}", s.ceiling)),
         ("night_paper", bit(s.night_paper).to_string()),
+        ("dark_ink", bit(s.dark_ink).to_string()),
     ];
     for (k, v) in pairs {
         if let Err(e) = lib.set_setting(&format!("room.{k}"), &v) {
@@ -99,6 +103,7 @@ mod tests {
             ceiling_on: true,
             ceiling: 0.9,
             night_paper: true,
+            dark_ink: true,
         };
         save(&lib, &s);
         assert_eq!(load(&lib), s);

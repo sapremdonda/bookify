@@ -663,7 +663,7 @@ impl BookRenderer {
             ambient: v4(e.ambient, 0.55),
             window_light: v4(e.window_light, 0.0),
             window_rect: [w.x0, w.x1, w.z0, w.z1],
-            window_misc: [w.y, exposure(e, r), self.detail, 0.0],
+            window_misc: [w.y, exposure(e, r), self.detail, e.dark_ink],
             lamp_pos: v4(r.lamp_pos, e.lamp),
             lamp_color: v4(e.lamp_color, 4.5),
             lamp_dir: v4(r.lamp_dir, 0.55),

@@ -57,6 +57,21 @@ impl PageText {
         s.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
+    /// Widen `start..end` so it doesn't cut words in half.
+    pub fn expand_to_words(&self, start: usize, end: usize) -> (usize, usize) {
+        let n = self.chars.len();
+        let word = |i: usize| self.chars.get(i).is_some_and(|c| c.c.is_alphanumeric());
+        let mut a = start.min(n);
+        let mut b = end.min(n);
+        while a > 0 && word(a) && word(a - 1) {
+            a -= 1;
+        }
+        while b > a && b < n && word(b - 1) && word(b) {
+            b += 1;
+        }
+        (a, b)
+    }
+
     /// Case-insensitive search. Whitespace in the query matches any run of whitespace
     /// (PDF line breaks).
     pub fn find_all(&self, query: &str) -> Vec<SearchHit> {
@@ -212,5 +227,15 @@ mod tests {
     fn far_points_select_nothing() {
         let p = page(&["abc"]);
         assert_eq!(p.char_near(0.9, 0.9), None);
+        let words = PageText {
+            page: 0,
+            chars: "hello big world"
+                .chars()
+                .map(|c| TextChar::new(c, [0.0; 4]))
+                .collect(),
+        };
+        assert_eq!(words.expand_to_words(2, 8), (0, 9)); // "llo bi" → "hello big"
+        assert_eq!(words.expand_to_words(6, 7), (6, 9));
+        assert_eq!(words.expand_to_words(14, 15), (10, 15));
     }
 }

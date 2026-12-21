@@ -36,6 +36,9 @@ pub enum Sfx {
     Switch { on: bool },
     /// Thunder after a lightning flash: `delay` seconds later, `loudness` 0..1.
     Thunder { delay: f32, loudness: f32 },
+    /// A soft two-note bell (focus timer): rising for "break time", falling for
+    /// "back to focus".
+    Chime { rising: bool },
 }
 
 // ------------------------------------------------------------------ DSP helpers
@@ -159,6 +162,13 @@ enum Voice {
         gain: f32,
         pan: f32,
         phase: f32,
+    },
+    /// A small bell: a few inharmonic partials with exponential decay.
+    Bell {
+        t: f32,
+        freq: f32,
+        gain: f32,
+        phases: [f32; 3],
     },
     /// A recorded one-shot (thunder, page, switch).
     Clip {
@@ -288,6 +298,27 @@ impl Voice {
                 let env = (x * std::f32::consts::PI).sin().powi(2);
                 let s = phase.sin() * env * *gain;
                 ((s * (1.0 - *pan), s * (1.0 + *pan), true), x >= 1.0)
+            }
+            Voice::Bell {
+                t,
+                freq,
+                gain,
+                phases,
+            } => {
+                *t += dt;
+                if *t < 0.0 {
+                    return ((0.0, 0.0, false), false);
+                }
+                const PARTIALS: [(f32, f32, f32); 3] =
+                    [(1.0, 1.0, 1.6), (2.76, 0.35, 3.2), (5.4, 0.12, 6.0)];
+                let attack = (*t / 0.004).min(1.0);
+                let mut s = 0.0;
+                for (p, (ratio, amp, decay)) in phases.iter_mut().zip(PARTIALS) {
+                    *p = (*p + TAU * *freq * ratio / sr) % TAU;
+                    s += p.sin() * amp * (-*t * decay).exp();
+                }
+                let s = s * attack * *gain;
+                ((s, s, false), *t > 3.0)
             }
         }
     }
@@ -466,9 +497,27 @@ impl Synth {
                 delay,
                 true,
             ),
+            Sfx::Chime { .. } => None,
         };
         if let Some(v) = recorded {
             self.voices.push(v);
+            return;
+        }
+        if let Sfx::Chime { rising } = sfx {
+            // E5 → A5 (rising) or A5 → E5 (falling).
+            let (a, b) = if rising {
+                (659.3, 880.0)
+            } else {
+                (880.0, 659.3)
+            };
+            for (i, freq) in [a, b].into_iter().enumerate() {
+                self.voices.push(Voice::Bell {
+                    t: -0.32 * i as f32,
+                    freq,
+                    gain: 0.16,
+                    phases: [0.0; 3],
+                });
+            }
             return;
         }
         let rng = &mut self.rng;
@@ -507,6 +556,7 @@ impl Synth {
                 crack: OnePole::default(),
                 brown: Brown::default(),
             },
+            Sfx::Chime { .. } => unreachable!("handled above"),
         };
         self.voices.push(v);
     }

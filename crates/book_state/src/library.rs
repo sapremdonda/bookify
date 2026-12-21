@@ -124,7 +124,25 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX highlights_book_page ON highlights(book_id, page);
     "#,
-    // v4+: append here, e.g. "ALTER TABLE books ADD COLUMN content_hash TEXT;"
+    // v4: reading time per book per day, and flashcard scheduling for highlights
+    r#"
+    CREATE TABLE reading_log (
+        book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+        day     INTEGER NOT NULL,
+        seconds INTEGER NOT NULL DEFAULT 0,
+        pages   INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (book_id, day)
+    );
+    CREATE TABLE cards (
+        highlight_id INTEGER PRIMARY KEY REFERENCES highlights(id) ON DELETE CASCADE,
+        due          INTEGER NOT NULL,
+        interval     REAL    NOT NULL DEFAULT 0,
+        ease         REAL    NOT NULL DEFAULT 2.5,
+        reps         INTEGER NOT NULL DEFAULT 0,
+        lapses       INTEGER NOT NULL DEFAULT 0
+    );
+    "#,
+    // v5+: append here, e.g. "ALTER TABLE books ADD COLUMN content_hash TEXT;"
     // TODO: identify books by a content hash (first/last 64 KiB + size) as well as the
     // path, so moving or renaming a PDF keeps its progress/bookmarks/notes.
 ];
@@ -146,7 +164,7 @@ fn path_key(path: &Path) -> String {
 }
 
 pub struct Library {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl Library {

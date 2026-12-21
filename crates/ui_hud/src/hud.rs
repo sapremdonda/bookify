@@ -1,10 +1,12 @@
 use std::path::PathBuf;
 
 mod reading;
+mod study;
 
 pub use reading::{
     pen_color32, ExportFormat, HighlightItem, ReadingView, SearchItem, HIGHLIGHT_COLORS,
 };
+pub use study::{fmt_duration, CardView, FocusPhase, FocusView, StatsView, StudyView};
 
 use egui::{Align2, Color32, CornerRadius, Frame, Key, Margin, RichText, Ui, Vec2};
 
@@ -74,6 +76,8 @@ pub struct RoomControls {
     pub ceiling_on: bool,
     pub ceiling: f32,
     pub night_paper: bool,
+    /// Light text on dark pages.
+    pub dark_ink: bool,
 }
 
 impl Default for RoomControls {
@@ -87,6 +91,7 @@ impl Default for RoomControls {
             ceiling_on: false,
             ceiling: 0.7,
             night_paper: false,
+            dark_ink: false,
         }
     }
 }
@@ -159,6 +164,7 @@ pub struct HudModel<'a> {
     pub settings: SettingsView<'a>,
     /// Liquid glass is active this frame (panels draw transparent).
     pub glass_active: bool,
+    pub study: StudyView<'a>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -213,6 +219,19 @@ pub enum HudAction {
         color: u8,
     },
     Export(ExportFormat),
+    FocusStart,
+    FocusPause,
+    FocusSkip,
+    FocusStop,
+    SetFocusLengths {
+        focus: u32,
+        rest: u32,
+    },
+    StartReview,
+    /// 0 Again, 1 Hard, 2 Good, 3 Easy.
+    GradeCard(u8),
+    ToggleReadAloud,
+    SetSpeechRate(i32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -252,6 +271,10 @@ pub struct Hud {
     highlight_edit: Option<(i64, String)>,
     /// Open this page's note in the Notes tab on the next frame.
     want_note_page: Option<u32>,
+    pub focus_open: bool,
+    pub stats_open: bool,
+    pub cards_open: bool,
+    card_revealed: bool,
 }
 
 /// How panels are drawn this frame (set once at the start of [`Hud::ui`]).
@@ -407,6 +430,15 @@ impl Hud {
         if self.settings_open {
             self.settings_panel(&ctx, model, &mut actions);
         }
+        if self.focus_open {
+            self.focus_panel(&ctx, model.night, &model.study, &mut actions);
+        }
+        if self.stats_open {
+            self.stats_panel(&ctx, model.night, &model.study);
+        }
+        if self.cards_open {
+            self.cards_panel(&ctx, model.night, &model.study, &mut actions);
+        }
         // Every visible HUD panel (areas and windows live on the "middle" layer order;
         // tooltips and menus are skipped) gets a glass slab behind it.
         self.panel_rects = ctx.memory(|m| {
@@ -427,7 +459,9 @@ impl Hud {
             .anchor(Align2::LEFT_TOP, Vec2::new(10.0, 10.0))
             .show(ctx, |ui| {
                 overlay_frame(model.night).show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    // Wrap onto a second row in narrow windows instead of running off screen.
+                    ui.set_max_width(ctx.content_rect().width() - 44.0);
+                    ui.horizontal_wrapped(|ui| {
                         if ui
                             .button("📂 Open…")
                             .on_hover_text("Open a PDF (Ctrl+O)")
@@ -498,6 +532,9 @@ impl Hud {
                         {
                             actions.push(HudAction::ToggleMute);
                         }
+                        ui.separator();
+                        self.study_buttons(ui, &model.study, model.book.is_some(), actions);
+                        ui.separator();
                         ui.toggle_value(&mut self.settings_open, "⚙").on_hover_text("Settings: graphics, liquid glass, accessibility (Ctrl+,)");
                         ui.toggle_value(&mut self.help_open, "❓")
                             .on_hover_text("Controls, version and updates");
@@ -981,6 +1018,16 @@ impl Hud {
                 if ui.checkbox(&mut hc, "High contrast").on_hover_text("Solid panels, stronger text and outlines (turns glass off)").changed() {
                     actions.push(HudAction::SetHighContrast(hc));
                 }
+                let mut rate = model.study.speech_rate;
+                if ui
+                    .add_enabled(
+                        model.study.speech_available,
+                        egui::Slider::new(&mut rate, -5..=5).text("Read-aloud speed"),
+                    )
+                    .changed()
+                {
+                    actions.push(HudAction::SetSpeechRate(rate));
+                }
                 ui.weak("Keyboard: Tab / Shift+Tab move between controls, Space or Enter activates, Esc closes panels. Ctrl+, opens these settings.");
             });
         self.settings_open = open;
@@ -1044,6 +1091,7 @@ impl Hud {
                     );
                 });
                 ui.checkbox(&mut r.night_paper, "Night paper (warmer, softer pages)");
+                ui.checkbox(&mut r.dark_ink, "Dark ink (light text on dark pages)");
                 ui.separator();
                 ui.label(RichText::new("Sound").strong());
                 ui.add_enabled_ui(model.sound.available, |ui| {
@@ -1192,6 +1240,7 @@ mod tests {
             sound: SoundView::default(),
             settings: SettingsView::default(),
             glass_active: false,
+            study: StudyView::default(),
         }
     }
 
@@ -1213,6 +1262,7 @@ mod tests {
             sound: SoundView::default(),
             settings: SettingsView::default(),
             glass_active: true,
+            study: StudyView::default(),
         };
         assert!(run(&mut hud, &model).is_empty());
         assert!(hud.shelf_open);
@@ -1272,6 +1322,12 @@ mod tests {
             },
         };
         hud.open_search();
+        hud.focus_open = true;
+        hud.stats_open = true;
+        hud.cards_open = true;
+        hud.card_revealed = true;
+        let week: Vec<(String, i64, i64)> =
+            (0..7).map(|i| ("Mon".to_string(), i * 400, i)).collect();
         hud.highlight_edit = Some((7, "draft".into()));
         for tab in [
             SidebarTab::Contents,
@@ -1308,6 +1364,30 @@ mod tests {
                     ..Default::default()
                 },
                 glass_active: false,
+                study: StudyView {
+                    focus: FocusView {
+                        phase: FocusPhase::Focus,
+                        remaining_secs: 300,
+                        ..Default::default()
+                    },
+                    stats: StatsView {
+                        week: &week,
+                        book_secs: Some(100),
+                        book_pages: Some(3),
+                        ..Default::default()
+                    },
+                    cards_due: 2,
+                    card: Some(CardView {
+                        front: "the ____",
+                        back: "the cat",
+                        note: "n",
+                        source: "T",
+                        page: 1,
+                        left_in_session: 2,
+                    }),
+                    speech_available: true,
+                    ..Default::default()
+                },
             };
             run(&mut hud, &model);
         }
@@ -1341,7 +1421,11 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.run_ui(egui::RawInput::default(), |_| {})
             .drop_without_applying_deltas();
-        let sources = [include_str!("hud.rs"), include_str!("hud/reading.rs")];
+        let sources = [
+            include_str!("hud.rs"),
+            include_str!("hud/reading.rs"),
+            include_str!("hud/study.rs"),
+        ];
         let mut missing = Vec::new();
         for src in sources {
             let code = src.split("#[cfg(test)]").next().unwrap_or(src);

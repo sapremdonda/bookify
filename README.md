@@ -215,6 +215,9 @@ env_logger        = "0.11.13"
 | `Ctrl+O` | Open a PDF |
 | `Ctrl+F` | Search the book (`Enter` / `Shift+Enter`: next / previous match) |
 | `Ctrl+H`, or hold `Shift` and drag | Highlighter: drag over text to highlight it |
+| `T` | Focus timer |
+| `R` | Read aloud (turns the pages as it goes) |
+| `D` | Dark-ink pages (light text on dark paper) |
 | `F11`, `Esc` | Fullscreen; close panels |
 
 The HUD has a top bar (open, shelf, contents and notes, bookmark, room, lamp, look around, zoom, help) and a bottom navigator (first/previous/next/last, page slider, *go to page* box). The **Reading tools** window has four tabs: the PDF outline (TOC), your bookmarks, your highlights, and a note editor for each visible page plus a list of all notes. The **Shelf** lists recently opened books with their progress. The **🏠 Room** panel sets the time of day (follow your computer's clock, or pick an hour), the weather, the desk lamp and ceiling light brightness, and "night paper" (warmer, softer pages for reading in the dark).
@@ -225,6 +228,14 @@ The HUD has a top bar (open, shelf, contents and notes, bookmark, room, lamp, lo
 * **🖊 Highlight** (`Ctrl+H`, or hold `Shift` at any time) turns a drag on the page into a text selection. Releasing the mouse saves the highlight in the chosen pen colour: yellow, green, blue or pink. In the **Highlights** tab you can recolour a highlight, add a note to it, jump to its page or remove it.
 * **Page notes** show up as a sticky note in the page's top-right corner. Click it to open the note.
 * **Export** (Highlights or Notes tab) saves every highlight, highlight note and page note, grouped by page, as **Markdown** (`.md`) or a **Word document** (`.docx`).
+
+### Study tools
+
+* **⏱ Focus timer** (`T`): Pomodoro-style focus and break sessions (25 and 5 minutes by default, adjustable), with every fourth break three times as long. A soft bell marks each change. On a break the lamp and ceiling light dim and the birds outside (crickets at night) get louder. When focus starts again, the room brightens.
+* **📊 Reading statistics**: time read today, your daily streak, the last seven days as a chart, time and pages for this book and for all books, and your reading pace. Time only counts while a book is open, the window is active and you've done something in the last two minutes.
+* **🃏 Flashcards**: every highlight becomes a card. A review shows the passage with its key words blanked out. Reveal it (`Space`), then grade yourself: `1` Again, `2` Hard, `3` Good, `4` Easy. Cards come back after a day, then six days, then at longer and longer gaps (spaced repetition, SM-2 style). The button shows how many cards are due.
+* **🎧 Read aloud** (`R`) reads the open pages with your computer's built-in voices (Windows' own speech synthesiser, no download needed), then turns the page and carries on. Change the speed in ⚙ Settings. Turning pages yourself makes it continue from the new spread.
+* **Dark ink** (`D`, or 🏠 Room): flips the pages to light text on dark paper for reading at night. Pictures keep their colours.
 
 ### The room
 
@@ -270,6 +281,8 @@ To hear the synthesised fallbacks without the app: `cargo run -p audio --example
 | `books` | `path` (unique, canonical), `title`, `page_count`, `file_size`, `current_page`, `last_opened` |
 | `bookmarks` | `book_id → books`, `page`, `label` (nearest TOC heading), unique per page |
 | `notes` | `book_id → books`, `page`, `body`, `created_at`, `updated_at`, unique per page |
+| `reading_log` | `book_id → books`, `day` (local day number), `seconds`, `pages` |
+| `cards` | `highlight_id → highlights`, `due` (day), `interval`, `ease`, `reps`, `lapses` |
 | `highlights` | `book_id → books`, `page`, `start`/`end` (character range on the page), `text`, `color`, `note`, `created_at` |
 | `settings` | `key`, `value`: room settings (`room.weather`, `room.lamp_on`, `room.hour`, …), graphics and UI preferences, window placement, highlighter pen |
 

@@ -111,6 +111,25 @@ pub struct App {
     audio: audio::Audio,
     page_sounds: crate::sounds::PageSounds,
     exit_requested: bool,
+    window_focused: bool,
+    tracker: crate::study::ReadingTracker,
+    focus: crate::study::FocusTimer,
+    review: crate::study::Review,
+    speaker: crate::speech::Speaker,
+    /// Read aloud is on (keeps going page after page).
+    read_aloud: bool,
+    /// Cached statistics for the HUD, and when they were read.
+    stats: StatsCache,
+}
+
+#[derive(Default)]
+struct StatsCache {
+    at: Option<Instant>,
+    streak: i64,
+    week: Vec<(String, i64, i64)>,
+    total: book_state::ReadingTotals,
+    book: Option<book_state::ReadingTotals>,
+    cards_due: usize,
 }
 
 impl App {
@@ -161,7 +180,22 @@ impl App {
             .and_then(|v| v.parse::<u8>().ok())
             .unwrap_or(0)
             % ui_hud::HIGHLIGHT_COLORS.len() as u8;
+        let tracker = crate::study::ReadingTracker::new(&library);
+        let focus = crate::study::FocusTimer::new(&library);
+        let speech_rate = library
+            .setting("speech.rate")
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
         let mut app = Self {
+            window_focused: true,
+            tracker,
+            focus,
+            review: Default::default(),
+            speaker: crate::speech::Speaker::new(speech_rate),
+            read_aloud: false,
+            stats: StatsCache::default(),
             engine,
             library,
             gfx: None,
@@ -216,6 +250,8 @@ impl App {
         self.save_progress();
         self.reader = None;
         self.selection = None;
+        self.read_aloud = false;
+        self.speaker.stop();
         self.hud.search_open = false;
         if let Some(g) = &mut self.gfx {
             g.book.clear_pages();
@@ -469,6 +505,44 @@ impl App {
                 self.after_highlight_change(r);
             }
             HudAction::Export(format) => self.export(format),
+            HudAction::FocusStart => {
+                self.focus.start();
+                self.audio.play(audio::Sfx::Chime { rising: false });
+            }
+            HudAction::FocusPause => self.focus.toggle_pause(),
+            HudAction::FocusSkip => {
+                if let Some(ev) = self.focus.skip() {
+                    self.on_focus_event(ev);
+                }
+            }
+            HudAction::FocusStop => self.focus.stop(),
+            HudAction::SetFocusLengths { focus, rest } => {
+                self.focus.focus_minutes = focus;
+                self.focus.break_minutes = rest;
+                self.focus.save(&self.library);
+            }
+            HudAction::StartReview => {
+                let book = self.reader.as_ref().map(|r| r.book_id);
+                self.review.start(&self.library, book);
+                self.stats.at = None;
+            }
+            HudAction::GradeCard(g) => {
+                let grade = match g {
+                    0 => book_state::Grade::Again,
+                    1 => book_state::Grade::Hard,
+                    2 => book_state::Grade::Good,
+                    _ => book_state::Grade::Easy,
+                };
+                self.review.answer(&self.library, grade);
+                self.stats.at = None;
+            }
+            HudAction::ToggleReadAloud => self.toggle_read_aloud(),
+            HudAction::SetSpeechRate(r) => {
+                self.speaker.rate = r.clamp(-5, 5);
+                let _ = self
+                    .library
+                    .set_setting("speech.rate", &self.speaker.rate.to_string());
+            }
             HudAction::ToggleMute => {
                 let m = !self.audio.muted();
                 self.audio.set_muted(m);
@@ -622,6 +696,7 @@ impl App {
             return;
         };
         let (a, b) = sel.range();
+        let (a, b) = t.expand_to_words(a, b);
         let text = t.text_range(a, b);
         let text = text.trim();
         if text.chars().count() < 2 {
@@ -670,6 +745,119 @@ impl App {
         }
     }
 
+    fn on_focus_event(&mut self, ev: crate::study::FocusEvent) {
+        use crate::study::FocusEvent;
+        self.focus.save(&self.library);
+        match ev {
+            FocusEvent::BreakStarted => {
+                self.audio.play(audio::Sfx::Chime { rising: true });
+                self.set_status("Time for a break: stretch, look out of the window.");
+            }
+            FocusEvent::FocusStarted => {
+                self.audio.play(audio::Sfx::Chime { rising: false });
+                self.set_status("Break's over. Back to the book.");
+            }
+        }
+    }
+
+    fn toggle_read_aloud(&mut self) {
+        self.read_aloud = !self.read_aloud && self.reader.is_some();
+        if !self.read_aloud {
+            self.speaker.stop();
+        }
+    }
+
+    /// Keep read-aloud going: speak the visible pages in order, then turn the page.
+    fn drive_speech(&mut self) {
+        if !self.read_aloud {
+            return;
+        }
+        let Some(r) = &mut self.reader else {
+            self.read_aloud = false;
+            self.speaker.stop();
+            return;
+        };
+        if !r.turner.is_idle() {
+            return;
+        }
+        let (left, right) = r.visible_pages();
+        let visible: Vec<u32> = [left, right].into_iter().flatten().collect();
+        // The reader turned away from the page being spoken: start over on this spread.
+        if self.speaker.page.is_some_and(|p| !visible.contains(&p)) {
+            self.speaker.stop();
+        }
+        if self.speaker.is_speaking() {
+            self.tracker.activity();
+            return;
+        }
+        let next = match self.speaker.page {
+            None => visible.first().copied(),
+            Some(p) => visible.iter().copied().find(|v| *v > p),
+        };
+        match next {
+            Some(page) => {
+                let Some(text) = r.text.get(&page) else {
+                    return; // still extracting; try again next tick
+                };
+                let words = crate::speech::speakable(&text.string());
+                if words.is_empty() {
+                    // A blank or picture-only page: count it as read.
+                    self.speaker.page = Some(page);
+                    return;
+                }
+                if let Err(e) = self.speaker.speak(page, &words) {
+                    self.read_aloud = false;
+                    self.set_status(format!("Read aloud: {e}"));
+                }
+            }
+            None => {
+                let last = r.info.page_count.saturating_sub(1);
+                if visible.contains(&last) {
+                    self.read_aloud = false;
+                    self.speaker.stop();
+                    self.set_status("Finished reading aloud: that was the last page.");
+                } else {
+                    self.speaker.page = None;
+                    r.turner.flip(TurnDir::Forward);
+                }
+            }
+        }
+    }
+
+    fn refresh_stats(&mut self) {
+        if self
+            .stats
+            .at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+        {
+            return;
+        }
+        self.tracker.flush(&self.library);
+        let today = crate::study::today();
+        let days = self.library.reading_days(today - 6).unwrap_or_default();
+        self.stats.week = (today - 6..=today)
+            .map(|d| {
+                let log = days
+                    .iter()
+                    .find(|l| l.day == d)
+                    .copied()
+                    .unwrap_or_default();
+                (crate::study::weekday_label(d), log.seconds, log.pages)
+            })
+            .collect();
+        self.stats.streak = self.library.reading_streak(today).unwrap_or(0);
+        self.stats.total = self.library.reading_totals(None).unwrap_or_default();
+        self.stats.book = self
+            .reader
+            .as_ref()
+            .and_then(|r| self.library.reading_totals(Some(r.book_id)).ok());
+        self.stats.cards_due = self
+            .library
+            .due_count(self.reader.as_ref().map(|r| r.book_id), today)
+            .unwrap_or(0);
+        self.stats.at = Some(Instant::now());
+    }
+
     fn toggle_bookmark(&mut self) {
         if let Some(r) = &mut self.reader {
             if let Err(e) = r.toggle_bookmark(&self.library) {
@@ -685,6 +873,17 @@ impl App {
             return;
         }
         let ctrl = self.modifiers.control_key();
+        // The flashcard window answers with Space and 1–4 itself.
+        if self.hud.cards_open {
+            let card_key = match &event.logical_key {
+                Key::Named(NamedKey::Space) => true,
+                Key::Character(c) => matches!(c.as_str(), "1" | "2" | "3" | "4"),
+                _ => false,
+            };
+            if card_key {
+                return;
+            }
+        }
         match &event.logical_key {
             Key::Named(NamedKey::ArrowRight | NamedKey::PageDown | NamedKey::Space) => {
                 self.flip(TurnDir::Forward)
@@ -735,6 +934,9 @@ impl App {
                     }
                 }
                 "h" | "H" if ctrl => self.apply(HudAction::ToggleHighlighter),
+                "t" | "T" => self.hud.focus_open = !self.hud.focus_open,
+                "r" | "R" if !ctrl => self.toggle_read_aloud(),
+                "d" | "D" if !ctrl => self.update_room(|s| s.dark_ink = !s.dark_ink),
                 "b" | "B" => self.toggle_bookmark(),
                 "l" | "L" => self.apply(HudAction::ToggleLamp),
                 "c" | "C" if !ctrl => self.update_room(|s| s.ceiling_on = !s.ceiling_on),
@@ -926,16 +1128,30 @@ impl App {
         if let Some(r) = &mut self.reader {
             if r.turner.update(dt).is_some_and(|s| s.turned) {
                 self.hud.on_spread_changed();
+                self.tracker.page_turned(2);
                 if let Err(e) = self.library.set_progress(r.book_id, r.progress_page()) {
                     log::warn!("saving progress failed: {e}");
                 }
             }
         }
         self.camera.update(dt);
+        let book_id = self.reader.as_ref().map(|r| r.book_id);
+        self.tracker
+            .tick(&self.library, book_id, self.window_focused, raw_dt as f64);
+        if let Some(ev) = self.focus.tick(raw_dt) {
+            self.on_focus_event(ev);
+        }
+        self.env.dim = self.focus.break_mix;
+        self.drive_speech();
+        self.refresh_stats();
         self.env.set_clock_hour(crate::room_settings::local_hour());
         let lighting_busy = self.env.update(dt);
         // Sound follows the room and the book.
-        self.audio.set_ambience(crate::sounds::ambience(&self.env));
+        self.audio.set_ambience(crate::sounds::with_break(
+            crate::sounds::ambience(&self.env),
+            &self.env,
+            self.focus.break_mix,
+        ));
         crate::sounds::thunder(&mut self.env, &self.audio);
         self.page_sounds
             .update(self.reader.as_ref().map(|r| &r.turner), &self.audio);
@@ -1031,6 +1247,46 @@ impl App {
                 frame_ms: g.governor.average_frame_ms(),
             },
             glass_active: glass_mode != render_3d::GlassMode::Off,
+            study: ui_hud::StudyView {
+                focus: ui_hud::FocusView {
+                    phase: match self.focus.phase {
+                        crate::study::Phase::Idle => ui_hud::FocusPhase::Idle,
+                        crate::study::Phase::Focus => ui_hud::FocusPhase::Focus,
+                        crate::study::Phase::Break { long: false } => {
+                            ui_hud::FocusPhase::ShortBreak
+                        }
+                        crate::study::Phase::Break { long: true } => ui_hud::FocusPhase::LongBreak,
+                    },
+                    remaining_secs: self.focus.remaining_secs(),
+                    paused: self.focus.paused(),
+                    focus_minutes: self.focus.focus_minutes,
+                    break_minutes: self.focus.break_minutes,
+                    finished_today: self.focus.finished_today,
+                },
+                stats: ui_hud::StatsView {
+                    today_secs: self.tracker.today_seconds(),
+                    streak_days: self.stats.streak,
+                    week: &self.stats.week,
+                    total_secs: self.stats.total.seconds,
+                    total_pages: self.stats.total.pages,
+                    book_secs: self.stats.book.map(|b| b.seconds),
+                    book_pages: self.stats.book.map(|b| b.pages),
+                },
+                cards_due: self.stats.cards_due,
+                card: self.review.current().map(|c| ui_hud::CardView {
+                    front: &self.review.front,
+                    back: &c.text,
+                    note: &c.note,
+                    source: &c.book_title,
+                    page: c.page,
+                    left_in_session: self.review.queue.len(),
+                }),
+                reviewed: self.review.reviewed,
+                reviewing: self.review.current().is_some(),
+                speech_available: crate::speech::Speaker::is_available(),
+                speaking: self.read_aloud,
+                speech_rate: self.speaker.rate,
+            },
         };
         let hud = &mut self.hud;
         let mut actions = Vec::new();
@@ -1369,6 +1625,14 @@ impl ApplicationHandler<UserEvent> for App {
             g.egui_ctx.egui_wants_pointer_input() || g.egui_ctx.is_pointer_over_egui();
         let egui_keyboard = g.egui_ctx.egui_wants_keyboard_input();
         let window = g.window.clone();
+        if matches!(
+            event,
+            WindowEvent::KeyboardInput { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+        ) {
+            self.tracker.activity();
+        }
 
         match event {
             WindowEvent::CloseRequested => {
@@ -1386,6 +1650,12 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::Focused(f) => {
+                self.window_focused = f;
+                if f {
+                    self.tracker.activity();
+                }
+            }
             WindowEvent::DroppedFile(path) => {
                 if path
                     .extension()
@@ -1439,11 +1709,33 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
         }
+        // Clocks (focus timer, read aloud, reading time) need a frame about once a second.
+        if self.focus.is_running() || self.read_aloud || self.reader.is_some() {
+            let at = self.last_frame
+                + Duration::from_millis(
+                    if self.focus.break_mix > 0.002 && self.focus.break_mix < 0.998 {
+                        100
+                    } else {
+                        1000
+                    },
+                );
+            if Instant::now() >= at {
+                if let Some(g) = &self.gfx {
+                    g.window.request_redraw();
+                }
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(at));
+                return;
+            }
+        }
         // Sleep until the next input / PDF result; animations re-request redraws themselves.
         event_loop.set_control_flow(ControlFlow::Wait);
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.save_progress();
+        self.tracker.flush(&self.library);
+        self.focus.save(&self.library);
+        self.speaker.stop();
     }
 }

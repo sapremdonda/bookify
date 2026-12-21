@@ -347,8 +347,9 @@ fn apply_marks(paper: vec3<f32>, uv_in: vec2<f32>, is_front: bool) -> vec3<f32> 
             continue;
         }
         switch kind {
-            case 0u: { c = c * m.rgb; }
-            case 1u: { c = mix(c, c * m.rgb, 0.85); }
+            // On dark-ink pages a multiply would vanish: glow instead.
+            case 0u: { c = mix(c * m.rgb, c * 0.7 + m.rgb * 0.32, g.window_misc.w); }
+            case 1u: { c = mix(mix(c, c * m.rgb, 0.85), c * 0.6 + m.rgb * 0.4, g.window_misc.w); }
             case 2u: { c = mix(c, m.rgb, 0.35); }
             default: {
                 // Sticky note: paper colour, a darker band at the top, faint ruled lines.
@@ -397,6 +398,15 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
             base = c * g.paper_tint.rgb;
             if (g.window_misc.z > 0.5) {
                 base *= 0.985 + 0.03 * value_noise(in.uv * vec2<f32>(380.0, 520.0));
+            }
+            let ink = g.window_misc.w;
+            if (ink > 0.001) {
+                // Dark ink: flip lightness but keep colour, then map onto warm
+                // near-black paper with soft cream ink.
+                let l = dot(base, vec3<f32>(0.2126, 0.7152, 0.0722));
+                let flipped = clamp(base - vec3<f32>(l) + vec3<f32>(1.0 - l), vec3<f32>(0.0), vec3<f32>(1.0));
+                let dark = mix(vec3<f32>(0.035, 0.032, 0.03), vec3<f32>(0.78, 0.72, 0.62), flipped);
+                base = mix(base, dark, ink);
             }
             base = apply_marks(base, in.uv, is_front);
             let spine_d = length(vec2<f32>(w.x, w.z * 0.5));

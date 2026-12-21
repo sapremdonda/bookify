@@ -89,6 +89,8 @@ pub struct EnvSettings {
     pub ceiling: f32,
     /// Warmer, lower-contrast pages for reading in the dark.
     pub night_paper: bool,
+    /// Dark-ink pages: light text on dark paper (overrides night paper).
+    pub dark_ink: bool,
 }
 
 impl Default for EnvSettings {
@@ -102,6 +104,7 @@ impl Default for EnvSettings {
             ceiling_on: false,
             ceiling: 0.7,
             night_paper: false,
+            dark_ink: false,
         }
     }
 }
@@ -133,6 +136,8 @@ pub struct EnvParams {
     pub ceiling_color: Vec3,
     pub paper_tint: Vec3,
     pub contrast: f32,
+    /// 0 normal pages … 1 dark-ink (inverted) pages.
+    pub dark_ink: f32,
     /// Seconds, for animating clouds / rain / snow.
     pub time: f32,
     pub desk_color: Vec3,
@@ -249,6 +254,7 @@ fn targets(s: &EnvSettings, hour: f32) -> EnvParams {
         ceiling_color,
         paper_tint,
         contrast,
+        dark_ink: if s.dark_ink { 1.0 } else { 0.0 },
         time: 0.0,
         desk_color: Vec3::new(0.34, 0.21, 0.12),
         cover_color: Vec3::new(0.32, 0.07, 0.06),
@@ -275,6 +281,7 @@ impl EnvParams {
         l1(&mut self.ceiling, goal.ceiling);
         l3(&mut self.paper_tint, goal.paper_tint);
         l1(&mut self.contrast, goal.contrast);
+        l1(&mut self.dark_ink, goal.dark_ink);
     }
 }
 
@@ -291,6 +298,8 @@ pub struct Environment {
     lightning: Option<f32>,
     /// Hour used when `follow_clock` is set (fed by the app from the local clock).
     clock_hour: f32,
+    /// Temporary lamp/ceiling dimming 0..1 (focus-timer breaks); not a saved setting.
+    pub dim: f32,
 }
 
 impl Environment {
@@ -308,6 +317,7 @@ impl Environment {
             flash: 0.0,
             rng: 0x9e37_79b9,
             lightning: None,
+            dim: 0.0,
             clock_hour,
         }
     }
@@ -356,7 +366,11 @@ impl Environment {
     /// Advance by `dt` seconds. Returns `true` while values are still changing.
     pub fn update(&mut self, dt: f32) -> bool {
         self.time = (self.time + dt) % 3600.0;
-        let goal = targets(&self.settings, self.hour());
+        let mut goal = targets(&self.settings, self.hour());
+        let keep = 1.0 - 0.65 * self.dim.clamp(0.0, 1.0);
+        goal.lamp *= keep;
+        goal.ceiling *= keep;
+        goal.ambient *= 1.0 - 0.3 * self.dim.clamp(0.0, 1.0);
         let before = self.current;
         self.current.approach(&goal, 1.0 - (-dt * 4.0).exp());
 

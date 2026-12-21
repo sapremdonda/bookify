@@ -38,6 +38,18 @@ pub fn ambience(env: &Environment) -> Ambience {
     }
 }
 
+/// During focus-timer breaks the outdoors gets livelier: birds by day, crickets by
+/// night (`mix` 0..1 eases in and out).
+pub fn with_break(mut a: Ambience, env: &Environment, mix: f32) -> Ambience {
+    if mix <= 0.0 {
+        return a;
+    }
+    let night = env.params().night;
+    a.birds += (1.0 - a.birds).min(0.75 * (1.0 - night)) * mix;
+    a.crickets += (1.0 - a.crickets).min(0.6 * night) * mix;
+    a
+}
+
 /// Detects the moments a page sound should play from the turner's state each frame.
 #[derive(Default)]
 pub struct PageSounds {

@@ -7,7 +7,8 @@
 mod hud;
 
 pub use hud::{
-    pen_color32, BookView, ExportFormat, HighlightItem, Hud, HudAction, HudModel, ReadingView,
-    RecentEntry, RoomControls, SearchItem, SettingsView, SidebarTab, SoundView, TocItem,
-    UpdateView, HIGHLIGHT_COLORS, PANEL_RADIUS,
+    fmt_duration, pen_color32, BookView, CardView, ExportFormat, FocusPhase, FocusView,
+    HighlightItem, Hud, HudAction, HudModel, ReadingView, RecentEntry, RoomControls, SearchItem,
+    SettingsView, SidebarTab, SoundView, StatsView, StudyView, TocItem, UpdateView,
+    HIGHLIGHT_COLORS, PANEL_RADIUS,
 };

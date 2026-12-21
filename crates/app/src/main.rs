@@ -17,6 +17,8 @@ mod prefs;
 mod reader;
 mod room_settings;
 mod sounds;
+mod speech;
+mod study;
 mod updates;
 mod window_size;
 
