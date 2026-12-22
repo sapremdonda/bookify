@@ -39,6 +39,8 @@ pub enum Sfx {
     /// A soft two-note bell (focus timer): rising for "break time", falling for
     /// "back to focus".
     Chime { rising: bool },
+    /// The cat purring when stroked.
+    Purr,
 }
 
 // ------------------------------------------------------------------ DSP helpers
@@ -170,6 +172,13 @@ enum Voice {
         gain: f32,
         phases: [f32; 3],
     },
+    /// A purr: low rumbling noise pulsing ~25 times a second, rising and falling with
+    /// each breath.
+    Purr {
+        t: f32,
+        lp1: OnePole,
+        lp2: OnePole,
+    },
     /// A recorded one-shot (thunder, page, switch).
     Clip {
         clip: Arc<Clip>,
@@ -299,6 +308,18 @@ impl Voice {
                 let s = phase.sin() * env * *gain;
                 ((s * (1.0 - *pan), s * (1.0 + *pan), true), x >= 1.0)
             }
+            Voice::Purr { t, lp1, lp2 } => {
+                *t += dt;
+                const DUR: f32 = 4.2;
+                let noise = rng.next();
+                let rumble = lp2.lp(lp1.lp(noise, 180.0, sr), 140.0, sr);
+                let pulse = (0.5 + 0.5 * (*t * TAU * 24.0).sin()).powi(3);
+                // Breathing in (quieter) and out (louder), ~1.4 s a breath.
+                let breath = 0.55 + 0.45 * (*t * TAU / 1.4).sin().abs();
+                let env = (*t / 0.3).min(1.0) * ((DUR - *t) / 0.6).clamp(0.0, 1.0);
+                let s = rumble * pulse * breath * env * 3.2;
+                ((s, s, false), *t >= DUR)
+            }
             Voice::Bell {
                 t,
                 freq,
@@ -381,6 +402,9 @@ pub struct Synth {
     wind_loop: Option<LoopPlayer>,
     cricket_loop: Option<LoopPlayer>,
     bird_loop: Option<LoopPlayer>,
+    /// Background music (indoors, dry).
+    pub radio: crate::radio::Radio,
+    pub radio_volume: f32,
 }
 
 impl Synth {
@@ -421,6 +445,8 @@ impl Synth {
             wind_loop: None,
             cricket_loop: None,
             bird_loop: None,
+            radio: crate::radio::Radio::new(sample_rate),
+            radio_volume: 0.5,
         }
     }
 
@@ -497,7 +523,7 @@ impl Synth {
                 delay,
                 true,
             ),
-            Sfx::Chime { .. } => None,
+            Sfx::Chime { .. } | Sfx::Purr => None,
         };
         if let Some(v) = recorded {
             self.voices.push(v);
@@ -518,6 +544,14 @@ impl Synth {
                     phases: [0.0; 3],
                 });
             }
+            return;
+        }
+        if sfx == Sfx::Purr {
+            self.voices.push(Voice::Purr {
+                t: 0.0,
+                lp1: OnePole::default(),
+                lp2: OnePole::default(),
+            });
             return;
         }
         let rng = &mut self.rng;
@@ -556,7 +590,7 @@ impl Synth {
                 crack: OnePole::default(),
                 brown: Brown::default(),
             },
-            Sfx::Chime { .. } => unreachable!("handled above"),
+            Sfx::Chime { .. } | Sfx::Purr => unreachable!("handled above"),
         };
         self.voices.push(v);
     }
@@ -608,6 +642,9 @@ impl Synth {
 
             let (mut out_l, mut out_r) = (0.0f32, 0.0f32); // outdoor (through glass)
             let (mut in_l, mut in_r) = (0.0f32, 0.0f32); // indoor (dry)
+            let music = self.radio.next_frame();
+            in_l += music[0] * self.radio_volume;
+            in_r += music[1] * self.radio_volume;
 
             // Rain hiss + droplets.
             let rain = self.level.rain;
@@ -850,5 +887,18 @@ mod tests {
         let mut buf = vec![0.0; 22_050];
         s.render(&mut buf, 1);
         assert!(rms(&buf) > 1e-3);
+    }
+
+    #[test]
+    fn purr_is_audible_and_ends() {
+        let mut s = Synth::new(16000);
+        s.trigger(Sfx::Purr);
+        let mut buf = vec![0.0; 16000 * 2 * 5];
+        s.render(&mut buf, 2);
+        let peak = buf.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let rms = (buf.iter().map(|v| v * v).sum::<f32>() / buf.len() as f32).sqrt();
+        assert!(peak > 0.02 && peak <= 1.0, "peak {peak}");
+        assert!(rms > 0.003, "rms {rms}");
+        assert!(s.voices.is_empty());
     }
 }

@@ -13,6 +13,7 @@ use crate::geometry::{
     build_block_walls, build_page_surface, build_turning_page, BookGeometry, CurlParams, Footprint,
     Mesh, Side, Vertex,
 };
+use crate::life::{build_cat, build_steam};
 use crate::props::{
     build_back_cover, build_front_cover, build_ribbons, build_shelf, Ribbon, ShelfBook,
 };
@@ -67,6 +68,10 @@ pub struct BookScene<'a> {
     pub ribbons: &'a [Ribbon],
     /// Recent books on the shelf.
     pub shelf: &'a [ShelfBook],
+    /// The cat on the windowsill (purring 0..1), if it's in the room.
+    pub cat: Option<f32>,
+    /// How hot the tea in the mug is, 0..1 (steam).
+    pub steam: f32,
 }
 
 #[repr(C)]
@@ -273,6 +278,8 @@ struct Targets {
 pub struct BookRenderer {
     /// (MSAA samples, pipeline) for each supported level.
     pipelines: Vec<(u32, wgpu::RenderPipeline)>,
+    /// Blended effect pipelines (steam), per MSAA level.
+    fx_pipelines: Vec<(u32, wgpu::RenderPipeline)>,
     globals_buf: wgpu::Buffer,
     globals_bg: wgpu::BindGroup,
     textures: TextureCache,
@@ -288,6 +295,8 @@ pub struct BookRenderer {
     obj_art: DrawObject,
     obj_ribbons: DrawObject,
     obj_shelf: DrawObject,
+    obj_cat: DrawObject,
+    obj_steam: DrawObject,
 
     mesh_cover: DynamicMesh,
     mesh_walls: DynamicMesh,
@@ -301,6 +310,9 @@ pub struct BookRenderer {
     mesh_art_none: DynamicMesh,
     mesh_ribbons: DynamicMesh,
     mesh_shelf: DynamicMesh,
+    mesh_cat: DynamicMesh,
+    mesh_steam: DynamicMesh,
+    steam_room: Option<RoomLayout>,
     /// What the dynamic prop meshes were last built from.
     front_key: Option<(BookGeometry, u32)>,
     ribbons_key: Option<(BookGeometry, Vec<Ribbon>)>,
@@ -421,9 +433,12 @@ impl BookRenderer {
         });
 
         // One pipeline per MSAA level we may switch to (quality settings change it live).
-        let make_pipeline = |samples: u32| {
+        let make = |samples: u32,
+                    fs: &'static str,
+                    blend: Option<wgpu::BlendState>,
+                    depth_write: bool| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("book"),
+            label: Some(fs),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
                 module: &shader,
@@ -444,7 +459,7 @@ impl BookRenderer {
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
+                depth_write_enabled: Some(depth_write),
                 depth_compare: Some(wgpu::CompareFunction::Less),
                 stencil: Default::default(),
                 bias: Default::default(),
@@ -452,11 +467,11 @@ impl BookRenderer {
             multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs_main"),
+                entry_point: Some(fs),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: surface_format,
-                    blend: None,
+                    blend,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -464,9 +479,21 @@ impl BookRenderer {
             cache: None,
         })
         };
+        let make_pipeline = |samples: u32| make(samples, "fs_main", None, true);
+        // See-through effects (steam): blended, and they don't hide what's behind.
+        let make_fx = |samples: u32| {
+            make(
+                samples,
+                "fs_steam",
+                Some(wgpu::BlendState::ALPHA_BLENDING),
+                false,
+            )
+        };
         let mut pipelines = vec![(1, make_pipeline(1))];
+        let mut fx_pipelines = vec![(1, make_fx(1))];
         if sample_count > 1 {
             pipelines.push((sample_count, make_pipeline(sample_count)));
+            fx_pipelines.push((sample_count, make_fx(sample_count)));
         }
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -519,6 +546,7 @@ impl BookRenderer {
         let mesh = |label| DynamicMesh::new(device, label);
         Self {
             pipelines,
+            fx_pipelines,
             globals_buf,
             globals_bg,
             textures: TextureCache::new(texture_layout, texture_budget_bytes),
@@ -533,6 +561,8 @@ impl BookRenderer {
             obj_art: obj("cover art"),
             obj_ribbons: obj("ribbons"),
             obj_shelf: obj("shelf books"),
+            obj_cat: obj("cat"),
+            obj_steam: obj("steam"),
             mesh_cover: mesh("cover"),
             mesh_walls: mesh("walls"),
             mesh_left: mesh("left page"),
@@ -544,6 +574,9 @@ impl BookRenderer {
             mesh_art_none: mesh("nothing"),
             mesh_ribbons: mesh("ribbons"),
             mesh_shelf: mesh("shelf books"),
+            mesh_cat: mesh("cat"),
+            mesh_steam: mesh("steam"),
+            steam_room: None,
             front_key: None,
             ribbons_key: None,
             shelf_key: None,
@@ -701,7 +734,7 @@ impl BookRenderer {
             sun_color: v4(e.sun_color, e.flash),
             sky_zenith: v4(e.sky_zenith, e.cloud),
             sky_horizon: v4(e.sky_horizon, e.fog),
-            weather: [e.rain, e.snow, 0.0, 0.0],
+            weather: [e.rain, e.snow, e.season, e.ground_snow],
             ambient: v4(e.ambient, 0.55),
             window_light: v4(e.window_light, 0.0),
             window_rect: [w.x0, w.x1, w.z0, w.z1],
@@ -769,6 +802,13 @@ impl BookRenderer {
             .set(queue, Vec3::ONE, Vec4::new(MAT_COVER, 0.0, 1.0, 0.0));
         self.obj_shelf
             .set(queue, Vec3::ONE, Vec4::new(MAT_COVER, 0.0, 1.0, 0.0));
+        self.obj_cat
+            .set(queue, Vec3::ONE, Vec4::new(MAT_COVER, 0.0, 1.0, 0.0));
+        self.obj_steam.set(
+            queue,
+            Vec3::ONE,
+            Vec4::new(MAT_PAPER, 0.0, 1.0, scene.steam.clamp(0.0, 1.0)),
+        );
         // Page edges yellow a little with use.
         let edges = Vec3::new(0.93, 0.9, 0.83).lerp(Vec3::new(0.84, 0.76, 0.6), wear * 0.8);
         self.obj_edges
@@ -923,7 +963,8 @@ impl BookRenderer {
         } else {
             &self.mesh_art_none
         };
-        let props: [(&DrawObject, &DynamicMesh, &wgpu::BindGroup); 5] = [
+        let props: [(&DrawObject, &DynamicMesh, &wgpu::BindGroup); 6] = [
+            (&self.obj_cat, &self.mesh_cat, &self.blank_bg),
             (&self.obj_front, &self.mesh_front, &self.blank_bg),
             (&self.obj_art, endpaper_mesh, &self.endpaper_bg),
             (&self.obj_art, &self.mesh_art, art),
@@ -935,6 +976,20 @@ impl BookRenderer {
             pass.set_bind_group(2, tex, &[]);
             pass.set_bind_group(3, tex, &[]);
             mesh.draw(&mut pass);
+        }
+        // See-through effects last, over everything solid.
+        if scene.steam > 0.01 {
+            let fx = self
+                .fx_pipelines
+                .iter()
+                .find(|(n, _)| *n == self.sample_count)
+                .map(|(_, p)| p)
+                .unwrap_or(&self.fx_pipelines[0].1);
+            pass.set_pipeline(fx);
+            pass.set_bind_group(1, &self.obj_steam.bind_group, &[]);
+            pass.set_bind_group(2, &self.blank_bg, &[]);
+            pass.set_bind_group(3, &self.blank_bg, &[]);
+            self.mesh_steam.draw(&mut pass);
         }
         if let (true, Some(t)) = (self.turning_visible, scene.turning) {
             pass.set_bind_group(1, &self.obj_turning.bind_group, &[]);
@@ -979,6 +1034,18 @@ impl BookRenderer {
             );
             self.mesh_ribbons.upload(device, queue, &self.scratch);
             self.ribbons_key = Some((scene.geometry, scene.ribbons.to_vec()));
+        }
+        match scene.cat {
+            Some(purr) => {
+                build_cat(scene.room, scene.env.time, purr, &mut self.scratch);
+                self.mesh_cat.upload(device, queue, &self.scratch);
+            }
+            None => self.mesh_cat.upload(device, queue, &Mesh::default()),
+        }
+        if self.steam_room.as_ref() != Some(scene.room) {
+            build_steam(scene.room, &mut self.scratch);
+            self.mesh_steam.upload(device, queue, &self.scratch);
+            self.steam_room = Some(*scene.room);
         }
         if self
             .shelf_key

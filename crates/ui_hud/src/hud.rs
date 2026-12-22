@@ -78,6 +78,22 @@ pub struct RoomControls {
     pub night_paper: bool,
     /// Light text on dark pages.
     pub dark_ink: bool,
+    /// 0 by the calendar, 1 spring, 2 summer, 3 autumn, 4 winter.
+    pub season: usize,
+    pub cat: bool,
+}
+
+/// Season choices, in `RoomControls::season` order.
+pub const SEASONS: [&str; 5] = ["By the calendar", "Spring", "Summer", "Autumn", "Winter"];
+
+/// Live weather from the internet (opt-in).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LiveWeatherView<'a> {
+    pub enabled: bool,
+    /// The town it is set to.
+    pub city: &'a str,
+    /// e.g. "Light rain, 7 °C in Paris, France" or an error.
+    pub status: &'a str,
 }
 
 impl Default for RoomControls {
@@ -92,6 +108,8 @@ impl Default for RoomControls {
             ceiling: 0.7,
             night_paper: false,
             dark_ink: false,
+            season: 0,
+            cat: true,
         }
     }
 }
@@ -104,7 +122,13 @@ pub struct SoundView {
     pub muted: bool,
     /// 0..1
     pub volume: f32,
+    /// Index into `RADIO_STATIONS` (0 = off).
+    pub radio: usize,
+    pub radio_volume: f32,
 }
+
+/// Radio stations, in `SoundView::radio` order.
+pub const RADIO_STATIONS: [&str; 3] = ["Off", "Lofi beats", "Ambient"];
 
 impl Default for SoundView {
     fn default() -> Self {
@@ -112,6 +136,8 @@ impl Default for SoundView {
             available: true,
             muted: false,
             volume: 0.8,
+            radio: 0,
+            radio_volume: 0.5,
         }
     }
 }
@@ -167,6 +193,7 @@ pub struct HudModel<'a> {
     pub study: StudyView<'a>,
     /// A label to show by the pointer (e.g. the title of a book on the shelf).
     pub pointer_label: Option<&'a str>,
+    pub live_weather: LiveWeatherView<'a>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -234,6 +261,14 @@ pub enum HudAction {
     GradeCard(u8),
     ToggleReadAloud,
     SetSpeechRate(i32),
+    /// Turn live weather on or off.
+    SetLiveWeather(bool),
+    /// Look up the weather for this town.
+    SetWeatherCity(String),
+    SetRadio {
+        station: usize,
+        volume: f32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -277,6 +312,7 @@ pub struct Hud {
     pub stats_open: bool,
     pub cards_open: bool,
     card_revealed: bool,
+    city_input: Option<String>,
 }
 
 /// How panels are drawn this frame (set once at the start of [`Hud::ui`]).
@@ -1114,9 +1150,45 @@ impl Hud {
                 );
                 ui.separator();
                 ui.label(RichText::new("Weather").strong());
+                let live = model.live_weather;
+                ui.add_enabled_ui(!live.enabled, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (i, name) in model.weathers.iter().enumerate() {
+                            ui.selectable_value(&mut r.weather, i, *name);
+                        }
+                    });
+                });
+                let mut on = live.enabled;
+                if ui
+                    .checkbox(&mut on, "Live weather from my town")
+                    .on_hover_text("Shows the real weather outside the window. Only the town name you type is sent, to the free Open-Meteo service, once every 15 minutes.")
+                    .changed()
+                {
+                    actions.push(HudAction::SetLiveWeather(on));
+                }
+                if live.enabled {
+                    let city = self.city_input.get_or_insert_with(|| live.city.to_owned());
+                    ui.horizontal(|ui| {
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(city)
+                                .desired_width(150.0)
+                                .hint_text("Town or city"),
+                        );
+                        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        if (ui.button("Set").clicked() || enter) && !city.trim().is_empty() {
+                            actions.push(HudAction::SetWeatherCity(city.trim().to_owned()));
+                        }
+                    });
+                    if !live.status.is_empty() {
+                        ui.weak(live.status);
+                    }
+                } else {
+                    self.city_input = None;
+                }
+                ui.label(RichText::new("Season").strong());
                 ui.horizontal_wrapped(|ui| {
-                    for (i, name) in model.weathers.iter().enumerate() {
-                        ui.selectable_value(&mut r.weather, i, *name);
+                    for (i, name) in SEASONS.iter().enumerate() {
+                        ui.selectable_value(&mut r.season, i, *name);
                     }
                 });
                 ui.separator();
@@ -1137,6 +1209,8 @@ impl Hud {
                 });
                 ui.checkbox(&mut r.night_paper, "Night paper (warmer, softer pages)");
                 ui.checkbox(&mut r.dark_ink, "Dark ink (light text on dark pages)");
+                ui.checkbox(&mut r.cat, "Cat on the windowsill")
+                    .on_hover_text("Click the cat to stroke it. Click the mug for a fresh cup of tea.");
                 ui.separator();
                 ui.label(RichText::new("Sound").strong());
                 ui.add_enabled_ui(model.sound.available, |ui| {
@@ -1158,6 +1232,32 @@ impl Hud {
                     });
                     if !model.sound.available {
                         ui.weak("No audio output device found.");
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("📻 Radio");
+                        let mut st = model.sound.radio;
+                        for (i, name) in RADIO_STATIONS.iter().enumerate() {
+                            ui.selectable_value(&mut st, i, *name);
+                        }
+                        if st != model.sound.radio {
+                            actions.push(HudAction::SetRadio {
+                                station: st,
+                                volume: model.sound.radio_volume,
+                            });
+                        }
+                    });
+                    if model.sound.radio > 0 {
+                        let mut v = model.sound.radio_volume;
+                        if ui
+                            .add(egui::Slider::new(&mut v, 0.0..=1.0).show_value(false).text("radio volume"))
+                            .changed()
+                        {
+                            actions.push(HudAction::SetRadio {
+                                station: model.sound.radio,
+                                volume: v,
+                            });
+                        }
+                        ui.weak("Music made up as it plays, never the same twice.");
                     }
                 });
                 ui.separator();
@@ -1287,6 +1387,7 @@ mod tests {
             glass_active: false,
             study: StudyView::default(),
             pointer_label: None,
+            live_weather: LiveWeatherView::default(),
         }
     }
 
@@ -1310,6 +1411,7 @@ mod tests {
             glass_active: true,
             study: StudyView::default(),
             pointer_label: Some("A book"),
+            live_weather: LiveWeatherView::default(),
         };
         assert!(run(&mut hud, &model).is_empty());
         // Closed by the reader: it stays closed (its ✕ works with no book open).
@@ -1406,6 +1508,8 @@ mod tests {
                     available: true,
                     muted: true,
                     volume: 0.5,
+                    radio: 1,
+                    radio_volume: 0.4,
                 },
                 settings: SettingsView {
                     high_contrast: true,
@@ -1437,6 +1541,11 @@ mod tests {
                     ..Default::default()
                 },
                 pointer_label: None,
+                live_weather: LiveWeatherView {
+                    enabled: true,
+                    city: "Oslo",
+                    status: "Snow, -3 °C",
+                },
             };
             run(&mut hud, &model);
         }

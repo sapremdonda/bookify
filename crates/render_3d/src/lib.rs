@@ -14,6 +14,7 @@
 pub mod camera;
 pub mod environment;
 pub mod geometry;
+pub mod life;
 pub mod page_turn;
 pub mod post;
 pub mod props;
@@ -23,7 +24,9 @@ pub mod room;
 pub mod texture_cache;
 
 pub use camera::{Camera, CameraMode};
-pub use environment::{EnvParams, EnvSettings, Environment, Weather};
+pub use environment::{
+    calendar_season, EnvParams, EnvSettings, Environment, SeasonSetting, Weather,
+};
 pub use geometry::{BookGeometry, CurlParams, Side, TurnDir};
 pub use page_turn::{ActiveTurn, PageTurner, TurnSettled};
 pub use post::{Compositor, GlassMode, GlassPanel};

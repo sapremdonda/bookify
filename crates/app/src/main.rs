@@ -12,6 +12,7 @@ mod annotations;
 mod app;
 mod bookobj;
 mod gpu;
+mod live_weather;
 mod logging;
 mod paths;
 mod prefs;

@@ -100,6 +100,28 @@ pub fn load_settings(lib: &Library) -> (f32, bool) {
     (volume, muted)
 }
 
+/// Saved radio station and volume.
+pub fn load_radio(lib: &Library) -> (audio::Station, f32) {
+    let station = lib
+        .setting("radio.station")
+        .ok()
+        .flatten()
+        .and_then(|v| audio::Station::from_key(&v))
+        .unwrap_or_default();
+    let volume = lib
+        .setting("radio.volume")
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.5);
+    (station, volume)
+}
+
+pub fn save_radio(lib: &Library, station: audio::Station, volume: f32) {
+    let _ = lib.set_setting("radio.station", station.key());
+    let _ = lib.set_setting("radio.volume", &format!("{volume:.3}"));
+}
+
 pub fn save_settings(lib: &Library, audio: &Audio) {
     let _ = lib.set_setting("audio.volume", &format!("{:.3}", audio.volume()));
     let _ = lib.set_setting("audio.muted", if audio.muted() { "1" } else { "0" });

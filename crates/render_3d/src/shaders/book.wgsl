@@ -228,7 +228,7 @@ fn sky_color(d: vec3<f32>) -> vec3<f32> {
     let hill = 0.05 + 0.045 * fbm(vec2<f32>(az * 3.0, 1.0)) + 0.02 * sin(az * 5.0);
     if (d.z < hill) {
         let haze = smoothstep(-0.2, hill, d.z);
-        var ground = mix(vec3<f32>(0.12, 0.17, 0.1), g.sky_horizon.rgb * 0.7, haze * 0.6);
+        var ground = mix(season_ground(vec2<f32>(az * 4.0, d.z * 40.0)), g.sky_horizon.rgb * 0.7, haze * 0.6);
         ground *= mix(1.0, 0.08, night);
         if (night > 0.4) {
             let lp = vec2<f32>(az * 300.0, d.z * 600.0);
@@ -245,6 +245,30 @@ fn sky_color(d: vec3<f32>) -> vec3<f32> {
     // Lightning.
     col += vec3<f32>(0.35, 0.38, 0.45) * g.sun_color.w;
     return col;
+}
+
+// Hillside colour through the year (weather.z: 0 spring, 1 summer, 2 autumn, 3 winter),
+// whitened by lying snow (weather.w).
+fn season_ground(p: vec2<f32>) -> vec3<f32> {
+    let s = g.weather.z;
+    let spring = vec3<f32>(0.13, 0.21, 0.08);
+    let summer = vec3<f32>(0.1, 0.16, 0.06);
+    let patches = fbm(p * 1.7);
+    let autumn = mix(vec3<f32>(0.24, 0.12, 0.04), vec3<f32>(0.3, 0.2, 0.05), patches);
+    let winter = vec3<f32>(0.11, 0.1, 0.09);
+    let k = fract(s);
+    var c: vec3<f32>;
+    if (s < 1.0) {
+        c = mix(spring, summer, k);
+    } else if (s < 2.0) {
+        c = mix(summer, autumn, k);
+    } else if (s < 3.0) {
+        c = mix(autumn, winter, k);
+    } else {
+        c = mix(winter, spring, k);
+    }
+    let snow = clamp(g.weather.w * (0.75 + 0.5 * patches), 0.0, 1.0);
+    return mix(c, vec3<f32>(0.78, 0.8, 0.85), snow);
 }
 
 // Falling rain streaks / snow flakes outside, seen through the glass (a few depth layers).
@@ -277,6 +301,26 @@ fn precipitation(gp: vec2<f32>, d: vec3<f32>, t: f32) -> vec3<f32> {
     return acc;
 }
 
+// Autumn leaves or spring blossom drifting past on dry days: colour and coverage.
+fn drifting(gp: vec2<f32>, t: f32) -> vec4<f32> {
+    let s = g.weather.z;
+    let autumn = clamp(1.0 - abs(s - 2.0) * 1.5, 0.0, 1.0);
+    let spring = clamp(1.0 - min(abs(s), abs(s - 4.0)) * 2.0, 0.0, 1.0);
+    let amt = max(autumn, spring) * (1.0 - g.weather.x) * (1.0 - g.weather.y) * (1.0 - g.sun_dir.w * 0.7);
+    if (amt < 0.01) {
+        return vec4<f32>(0.0);
+    }
+    let q = gp * vec2<f32>(1.3, 1.3) + vec2<f32>(t * 0.3 + sin(t * 0.4) * 0.6, t * 0.4);
+    let cell = floor(q);
+    let h = hash21(cell + vec2<f32>(5.0, 9.0));
+    let wob = vec2<f32>(sin(t * 2.3 + h * 30.0), cos(t * 1.7 + h * 21.0)) * 0.18;
+    let c = fract(q) - vec2<f32>(0.5) - wob;
+    let leaf = step(0.7, h) * smoothstep(0.075, 0.045, length(c * vec2<f32>(1.0, 1.6 + 0.8 * sin(t * 3.0 + h * 9.0))));
+    let col = mix(vec3<f32>(0.95, 0.72, 0.8), mix(vec3<f32>(0.55, 0.16, 0.03), vec3<f32>(0.7, 0.42, 0.05), h), autumn);
+    let light = 0.25 + luminance(g.sky_horizon.rgb) * 0.9;
+    return vec4<f32>(col * light, leaf * amt);
+}
+
 // Raindrops sitting on / running down the glass.
 fn glass_drops(gp: vec2<f32>, t: f32) -> f32 {
     let rain = g.weather.x;
@@ -298,9 +342,18 @@ fn window_view(p: vec3<f32>) -> vec3<f32> {
     let gp = vec2<f32>(p.x, p.z);
     var col = sky_color(d);
     col += precipitation(gp, d, t);
+    let leaves = drifting(gp, t);
+    col = mix(col, leaves.rgb, leaves.a);
     // Drops refract a brighter, blurred view and catch the room light.
     let drops = glass_drops(gp, t);
     col = mix(col, sky_color(normalize(d + vec3<f32>(0.0, 0.0, 0.08))) * 1.3 + g.lamp_color.rgb * g.lamp_pos.w * 0.05, drops * 0.7);
+    // Each drop holds a tiny bright point of the lamp (and ceiling light), strongest at
+    // night when there is little light outside to compete.
+    if (drops > 0.0) {
+        let sparkle = glass_drops(gp + vec2<f32>(0.012, -0.018), t) * drops;
+        let room_light = g.lamp_color.rgb * g.lamp_pos.w * 1.4 + g.ceil_color.rgb * g.ceil_pos.w * 0.5;
+        col += room_light * pow(sparkle, 3.0) * (0.35 + g.sun_dir.w);
+    }
     // Faint reflection of the lit room on the glass at night.
     col += (g.ambient.rgb * 0.4 + g.lamp_color.rgb * g.lamp_pos.w * 0.03) * g.sun_dir.w;
     return col;
@@ -511,4 +564,24 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
     // Gentle tone mapping so sunlight patches and lamp hot-spots roll off.
     lit = lit / (1.0 + luminance(lit) * 0.35) * 1.2;
     return vec4<f32>(lit, 1.0);
+}
+
+// Steam rising from the mug: soft, drifting wisps (obj.params.w = how hot the tea is).
+@fragment
+fn fs_steam(in: VsOut) -> @location(0) vec4<f32> {
+    let t = g.camera_pos.w;
+    let uv = in.uv;
+    let phase = in.color.r * 7.0;
+    let heat = obj.params.w;
+    let sway = sin(uv.y * 5.0 - t * 1.2 + phase) * 0.14 * uv.y + sin(t * 0.5 + phase) * 0.05 * uv.y;
+    let x = uv.x - 0.5 + sway;
+    let n = fbm(vec2<f32>(x * 3.5 + phase, uv.y * 2.4 - t * 0.45));
+    let core = smoothstep(0.3, 0.02, abs(x)) * (1.0 - uv.y * 0.5);
+    let fade = smoothstep(0.0, 0.1, uv.y) * (1.0 - smoothstep(0.35, 0.95, uv.y));
+    let a = clamp(core * fade * smoothstep(0.3, 0.72, n) * heat * 0.8, 0.0, 0.6);
+    let light = g.ambient.rgb * 3.0 + g.lamp_color.rgb * g.lamp_pos.w * 0.45
+        + g.window_light.rgb * 0.5 + g.ceil_color.rgb * g.ceil_pos.w * 0.3;
+    var col = (vec3<f32>(0.85) * light + vec3<f32>(0.04)) * g.window_misc.y;
+    col = col / (1.0 + luminance(col) * 0.35) * 1.2;
+    return vec4<f32>(col, a);
 }

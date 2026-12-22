@@ -264,6 +264,17 @@ The book sits on a desk in front of a window. Behind you are a bed, a bookshelf 
 * **Lighting:** the desk lamp is a spotlight aimed at the book; the ceiling light lights the whole room.
 * **Exposure** adapts to the light on the page, so it stays readable in bright sun and by lamplight at night.
 
+### Room life
+
+* **Seasons** follow the calendar (or pick one in 🏠 Room): long, high summer days and short, low winter ones; green hills in spring and summer, russet in autumn, snow lying in winter; autumn leaves and spring blossom drift past on dry days.
+* **Live weather** (opt-in, 🏠 Room → *Live weather from my town*): type your town and the window shows the real weather there, refreshed every 15 minutes. Only the town name, and then its coordinates, are sent, to the free [Open-Meteo](https://open-meteo.com) service. Southern-hemisphere towns flip the seasons.
+* **The cat** sleeps on the windowsill, breathing slowly, with the odd ear twitch and tail flick. Click it to stroke it and it purrs. It can be sent away in 🏠 Room.
+* **Tea:** the mug steams for about 40 minutes. Click it for a fresh cup.
+* **Rain on the glass** catches little points of lamplight at night.
+* **📻 Radio** (🏠 Room → Sound): *Lofi beats* or *Ambient*. The music is generated as it plays (electric-piano jazz chords, swung drums and vinyl crackle, or slow pads), so it is never the same twice and there is nothing to license. It has its own volume under the main one.
+
+At *Low* graphics quality the cat and steam stand still and no extra frames are drawn for them, to save power.
+
 ### Settings, liquid glass and accessibility
 
 **⚙ Settings** (or `Ctrl+,`) has three sections:

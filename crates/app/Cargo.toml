@@ -29,6 +29,9 @@ pollster.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 docx-rs.workspace = true
+ureq.workspace = true
+rustls.workspace = true
+serde_json.workspace = true
 log.workspace = true
 env_logger.workspace = true
 

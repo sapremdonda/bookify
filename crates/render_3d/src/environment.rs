@@ -74,6 +74,75 @@ impl Weather {
     }
 }
 
+/// Time of year: follow the calendar, or pick one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SeasonSetting {
+    #[default]
+    Auto,
+    Spring,
+    Summer,
+    Autumn,
+    Winter,
+}
+
+impl SeasonSetting {
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::Spring,
+        Self::Summer,
+        Self::Autumn,
+        Self::Winter,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "By the calendar",
+            Self::Spring => "Spring",
+            Self::Summer => "Summer",
+            Self::Autumn => "Autumn",
+            Self::Winter => "Winter",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Spring => "spring",
+            Self::Summer => "summer",
+            Self::Autumn => "autumn",
+            Self::Winter => "winter",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.key() == s)
+    }
+
+    /// Season as a number: 0 spring, 1 summer, 2 autumn, 3 winter (fractions blend).
+    pub fn value(self, calendar: f32) -> f32 {
+        match self {
+            Self::Auto => calendar.rem_euclid(4.0),
+            Self::Spring => 0.0,
+            Self::Summer => 1.0,
+            Self::Autumn => 2.0,
+            Self::Winter => 3.0,
+        }
+    }
+}
+
+/// The calendar's season for a day of the year (1..366): the spring equinox (about
+/// day 79) is 0.0, midsummer 1.0, and so on. The southern hemisphere is half a year
+/// ahead.
+pub fn calendar_season(day_of_year: u32, southern: bool) -> f32 {
+    let s = (day_of_year as f32 - 79.0) / 365.25 * 4.0 + if southern { 2.0 } else { 0.0 };
+    s.rem_euclid(4.0)
+}
+
+/// −1 deep winter … +1 high summer.
+fn summer_amount(season: f32) -> f32 {
+    ((season - 1.0) * std::f32::consts::FRAC_PI_2).cos()
+}
+
 /// What the reader controls.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EnvSettings {
@@ -91,6 +160,9 @@ pub struct EnvSettings {
     pub night_paper: bool,
     /// Dark-ink pages: light text on dark paper (overrides night paper).
     pub dark_ink: bool,
+    pub season: SeasonSetting,
+    /// The cat asleep on the windowsill.
+    pub cat: bool,
 }
 
 impl Default for EnvSettings {
@@ -105,6 +177,8 @@ impl Default for EnvSettings {
             ceiling: 0.7,
             night_paper: false,
             dark_ink: false,
+            season: SeasonSetting::Auto,
+            cat: true,
         }
     }
 }
@@ -138,6 +212,10 @@ pub struct EnvParams {
     pub contrast: f32,
     /// 0 normal pages … 1 dark-ink (inverted) pages.
     pub dark_ink: f32,
+    /// 0 spring, 1 summer, 2 autumn, 3 winter (fractions blend).
+    pub season: f32,
+    /// Snow lying outside, 0..1.
+    pub ground_snow: f32,
     /// Seconds, for animating clouds / rain / snow.
     pub time: f32,
     pub desk_color: Vec3,
@@ -160,17 +238,27 @@ fn smooth01(x: f32) -> f32 {
 /// Sun (or moon) direction for an hour of the day. The window faces +Y; the sun rises on
 /// the left (−X) and sets on the right (+X), always on the window's side of the house.
 pub fn celestial_dir(hour: f32) -> (Vec3, f32) {
-    let day_phase = (hour - 6.0) / 12.0; // 0 at sunrise, 1 at sunset
+    celestial_dir_in(hour, 0.0)
+}
+
+/// Sun (or moon) direction at `hour` in a season (0 spring … 3 winter): long high days
+/// in summer, short low ones in winter.
+pub fn celestial_dir_in(hour: f32, season: f32) -> (Vec3, f32) {
+    let k = summer_amount(season);
+    let sunrise = 6.0 - 1.3 * k;
+    let sunset = 18.0 + 2.3 * k;
+    let day_len = sunset - sunrise;
+    let day_phase = (hour - sunrise) / day_len; // 0 at sunrise, 1 at sunset
     let (phase, is_moon) = if (0.0..=1.0).contains(&day_phase) {
         (day_phase, false)
     } else {
         // Moon: the same arc through the night.
-        (((hour - 18.0).rem_euclid(24.0)) / 12.0, true)
+        (((hour - sunset).rem_euclid(24.0)) / (24.0 - day_len), true)
     };
     let max_el: f32 = if is_moon {
         45f32.to_radians()
     } else {
-        62f32.to_radians()
+        (60.0 + 12.0 * k).to_radians()
     };
     let el = (phase * PI).sin() * max_el;
     let az = phase * PI; // 0 → left, π → right
@@ -185,9 +273,12 @@ pub fn celestial_dir(hour: f32) -> (Vec3, f32) {
     (dir, sun_el)
 }
 
-fn targets(s: &EnvSettings, hour: f32) -> EnvParams {
+fn targets(s: &EnvSettings, hour: f32, calendar_season: f32) -> EnvParams {
     let (cloud, rain, snow, fog) = s.weather.amounts();
-    let (dir, sun_el) = celestial_dir(hour);
+    let season = s.season.value(calendar_season);
+    let (dir, sun_el) = celestial_dir_in(hour, season);
+    let winter = (-summer_amount(season)).max(0.0);
+    let ground_snow = (snow * 0.9 + winter * winter * 0.55 * (1.0 - rain)).clamp(0.0, 1.0);
     // Day factor from sun elevation, with twilight around the horizon.
     let day = smooth01((sun_el + 0.12) / 0.35);
     let golden = smooth01(1.0 - (sun_el - 0.05).abs() / 0.3) * day; // low sun
@@ -255,6 +346,8 @@ fn targets(s: &EnvSettings, hour: f32) -> EnvParams {
         paper_tint,
         contrast,
         dark_ink: if s.dark_ink { 1.0 } else { 0.0 },
+        season,
+        ground_snow,
         time: 0.0,
         desk_color: Vec3::new(0.34, 0.21, 0.12),
         cover_color: Vec3::new(0.32, 0.07, 0.06),
@@ -282,6 +375,16 @@ impl EnvParams {
         l3(&mut self.paper_tint, goal.paper_tint);
         l1(&mut self.contrast, goal.contrast);
         l1(&mut self.dark_ink, goal.dark_ink);
+        // Seasons are cyclic: take the short way round (winter → spring).
+        let mut ds = goal.season - self.season;
+        if ds > 2.0 {
+            ds -= 4.0;
+        } else if ds < -2.0 {
+            ds += 4.0;
+        }
+        self.season = (self.season + ds * k).rem_euclid(4.0);
+        // Snow settles and melts slowly.
+        self.ground_snow += (goal.ground_snow - self.ground_snow) * k * 0.15;
     }
 }
 
@@ -300,6 +403,8 @@ pub struct Environment {
     clock_hour: f32,
     /// Temporary lamp/ceiling dimming 0..1 (focus-timer breaks); not a saved setting.
     pub dim: f32,
+    /// The calendar's season (fed by the app from the date), for `SeasonSetting::Auto`.
+    pub calendar_season: f32,
 }
 
 impl Environment {
@@ -310,7 +415,7 @@ impl Environment {
             settings.hour
         };
         Self {
-            current: targets(&settings, hour),
+            current: targets(&settings, hour, 0.5),
             settings,
             time: 0.0,
             next_flash: 6.0,
@@ -318,8 +423,16 @@ impl Environment {
             rng: 0x9e37_79b9,
             lightning: None,
             dim: 0.0,
+            calendar_season: 0.5,
             clock_hour,
         }
+    }
+
+    /// Jump straight to the current settings (no easing), e.g. at start-up.
+    pub fn snap(&mut self) {
+        let time = self.current.time;
+        self.current = targets(&self.settings, self.hour(), self.calendar_season);
+        self.current.time = time;
     }
 
     pub fn params(&self) -> &EnvParams {
@@ -366,7 +479,7 @@ impl Environment {
     /// Advance by `dt` seconds. Returns `true` while values are still changing.
     pub fn update(&mut self, dt: f32) -> bool {
         self.time = (self.time + dt) % 3600.0;
-        let mut goal = targets(&self.settings, self.hour());
+        let mut goal = targets(&self.settings, self.hour(), self.calendar_season);
         let keep = 1.0 - 0.65 * self.dim.clamp(0.0, 1.0);
         goal.lamp *= keep;
         goal.ceiling *= keep;
@@ -436,12 +549,12 @@ mod tests {
             lamp_on: false,
             ..Default::default()
         };
-        let dark = targets(&s, 23.0);
+        let dark = targets(&s, 23.0, 0.5);
         s.lamp_on = true;
-        let lit = targets(&s, 23.0);
+        let lit = targets(&s, 23.0, 0.5);
         assert!(dark.night > 0.9);
         assert!(lit.room_brightness() > dark.room_brightness() * 2.0);
-        let day = targets(&EnvSettings::default(), 12.0);
+        let day = targets(&EnvSettings::default(), 12.0, 0.5);
         assert!(day.room_brightness() > dark.room_brightness() * 5.0);
     }
 
@@ -480,5 +593,25 @@ mod tests {
         assert!((hour_from_unix(0, 0) - 0.0).abs() < 1e-6);
         assert!((hour_from_unix(3600 * 5, 3600 * 2) - 7.0).abs() < 1e-6);
         assert!((hour_from_unix(3600, -3600 * 3) - 22.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn seasons_change_day_length_and_snow() {
+        // Summer: the sun is up at 20:00; winter: down by 17:00.
+        assert!(celestial_dir_in(20.0, 1.0).1 > 0.0);
+        assert!(celestial_dir_in(17.0, 3.0).1 < 0.0);
+        let (_, noon_summer) = celestial_dir_in(13.0, 1.0);
+        let (_, noon_winter) = celestial_dir_in(12.0, 3.0);
+        assert!(noon_summer > noon_winter + 0.2);
+        let winter = EnvSettings {
+            season: SeasonSetting::Winter,
+            ..Default::default()
+        };
+        assert!(targets(&winter, 12.0, 0.0).ground_snow > 0.3);
+        assert_eq!(targets(&EnvSettings::default(), 12.0, 1.0).ground_snow, 0.0);
+        // Calendar: late June is summer, late December winter (north), and the reverse south.
+        assert!((calendar_season(172, false) - 1.0).abs() < 0.05);
+        assert!((calendar_season(355, false) - 3.0).abs() < 0.05);
+        assert!((calendar_season(172, true) - 3.0).abs() < 0.05);
     }
 }

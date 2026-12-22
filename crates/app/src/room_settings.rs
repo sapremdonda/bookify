@@ -1,7 +1,7 @@
 //! Room environment settings: persistence in the library and HUD conversions.
 
 use book_state::Library;
-use render_3d::{EnvSettings, Weather};
+use render_3d::{EnvSettings, SeasonSetting, Weather};
 use ui_hud::RoomControls;
 
 /// Local time of day in hours (0..24).
@@ -9,6 +9,12 @@ pub fn local_hour() -> f32 {
     use chrono::Timelike;
     let now = chrono::Local::now();
     now.hour() as f32 + now.minute() as f32 / 60.0 + now.second() as f32 / 3600.0
+}
+
+/// Today's season by the calendar (`southern` hemisphere flips it).
+pub fn calendar_season(southern: bool) -> f32 {
+    use chrono::Datelike;
+    render_3d::calendar_season(chrono::Local::now().ordinal(), southern)
 }
 
 pub fn weather_names() -> Vec<&'static str> {
@@ -29,6 +35,11 @@ pub fn to_controls(s: &EnvSettings) -> RoomControls {
         ceiling: s.ceiling,
         night_paper: s.night_paper,
         dark_ink: s.dark_ink,
+        season: SeasonSetting::ALL
+            .iter()
+            .position(|v| *v == s.season)
+            .unwrap_or(0),
+        cat: s.cat,
     }
 }
 
@@ -43,6 +54,11 @@ pub fn from_controls(c: &RoomControls) -> EnvSettings {
         ceiling: c.ceiling,
         night_paper: c.night_paper,
         dark_ink: c.dark_ink,
+        season: SeasonSetting::ALL
+            .get(c.season)
+            .copied()
+            .unwrap_or_default(),
+        cat: c.cat,
     }
 }
 
@@ -63,6 +79,10 @@ pub fn load(lib: &Library) -> EnvSettings {
         ceiling: f("ceiling", d.ceiling),
         night_paper: b("night_paper", d.night_paper),
         dark_ink: b("dark_ink", d.dark_ink),
+        season: get("season")
+            .and_then(|v| SeasonSetting::from_key(&v))
+            .unwrap_or(d.season),
+        cat: b("cat", d.cat),
     }
 }
 
@@ -78,6 +98,8 @@ pub fn save(lib: &Library, s: &EnvSettings) {
         ("ceiling", format!("{:.3}", s.ceiling)),
         ("night_paper", bit(s.night_paper).to_string()),
         ("dark_ink", bit(s.dark_ink).to_string()),
+        ("season", s.season.key().to_string()),
+        ("cat", bit(s.cat).to_string()),
     ];
     for (k, v) in pairs {
         if let Err(e) = lib.set_setting(&format!("room.{k}"), &v) {
@@ -104,6 +126,8 @@ mod tests {
             ceiling: 0.9,
             night_paper: true,
             dark_ink: true,
+            season: SeasonSetting::Autumn,
+            cat: false,
         };
         save(&lib, &s);
         assert_eq!(load(&lib), s);

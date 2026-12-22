@@ -29,6 +29,8 @@ pub enum UserEvent {
     PdfWake,
     /// Progress from the background update check.
     Update(updater::UpdateStatus),
+    /// A live weather report (or why there isn't one).
+    LiveWeather(Result<crate::live_weather::Report, String>),
 }
 
 pub struct Options {
@@ -126,6 +128,27 @@ pub struct App {
     shelf: Vec<(PathBuf, String, render_3d::ShelfBook)>,
     /// Spine under the pointer.
     shelf_hover: Option<usize>,
+    proxy: EventLoopProxy<UserEvent>,
+    live: LiveWeather,
+    /// When the tea was last poured (steam fades as it cools).
+    tea_poured: Instant,
+    /// How much the cat is purring, 0..1 (fades after a stroke).
+    purr: f32,
+    radio: (audio::Station, f32),
+}
+
+/// Tea stays steaming for this long.
+const TEA_COOLS: Duration = Duration::from_secs(40 * 60);
+
+/// Opt-in live weather state.
+#[derive(Default)]
+struct LiveWeather {
+    enabled: bool,
+    city: String,
+    report: Option<crate::live_weather::Report>,
+    status: String,
+    next_fetch: Option<Instant>,
+    in_flight: bool,
 }
 
 #[derive(Default)]
@@ -140,6 +163,7 @@ struct StatsCache {
 
 impl App {
     pub fn new(proxy: EventLoopProxy<UserEvent>, options: Options) -> Self {
+        let proxy_keep = proxy.clone();
         let mut updates = UpdateState::new(proxy.clone(), updater::UpdateStatus::Checking);
         match &options.update_error {
             Some(e) => updates.set(updater::UpdateStatus::Failed(e.clone())),
@@ -172,10 +196,13 @@ impl App {
         } else {
             audio::Audio::disabled("sound turned off (--no-sound)")
         };
-        let env = Environment::new(
+        let radio = crate::sounds::load_radio(&library);
+        let mut env = Environment::new(
             crate::room_settings::load(&library),
             crate::room_settings::local_hour(),
         );
+        env.calendar_season = crate::room_settings::calendar_season(false);
+        env.snap();
         let mut camera = Camera::new(Vec2::new(1280.0, 800.0));
         camera.set_bounds(room.inner_min(), room.inner_max());
         camera.set_head(room.head);
@@ -204,6 +231,20 @@ impl App {
             stats: StatsCache::default(),
             shelf: Vec::new(),
             shelf_hover: None,
+            live: LiveWeather {
+                enabled: library.setting("weather.live").ok().flatten().as_deref() == Some("1"),
+                city: library
+                    .setting("weather.city")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default(),
+                next_fetch: Some(Instant::now()),
+                ..Default::default()
+            },
+            proxy: proxy_keep,
+            tea_poured: Instant::now(),
+            purr: 0.0,
+            radio,
             engine,
             library,
             gfx: None,
@@ -235,6 +276,9 @@ impl App {
             exit_requested: false,
         };
         app.refresh_recent();
+        if app.radio.0 != audio::Station::Off {
+            app.audio.set_radio(app.radio.0, app.radio.1);
+        }
         if let Some(path) = options.open {
             app.open_book(&path);
         }
@@ -572,6 +616,41 @@ impl App {
                 self.stats.at = None;
             }
             HudAction::ToggleReadAloud => self.toggle_read_aloud(),
+            HudAction::SetRadio { station, volume } => {
+                let st = audio::Station::ALL
+                    .get(station)
+                    .copied()
+                    .unwrap_or_default();
+                self.radio = (st, volume.clamp(0.0, 1.0));
+                self.audio.set_radio(st, self.radio.1);
+                crate::sounds::save_radio(&self.library, st, self.radio.1);
+            }
+            HudAction::SetLiveWeather(on) => {
+                self.live.enabled = on;
+                let _ = self
+                    .library
+                    .set_setting("weather.live", if on { "1" } else { "0" });
+                if on {
+                    self.live.next_fetch = Some(Instant::now());
+                    if let Some(r) = &self.live.report {
+                        self.env.settings.weather = r.weather;
+                    }
+                    if self.live.city.trim().is_empty() {
+                        self.live.status = "Type your town and press Set.".into();
+                    }
+                } else {
+                    // Back to the weather picked by hand.
+                    self.env.settings.weather = crate::room_settings::load(&self.library).weather;
+                    self.live.status.clear();
+                }
+            }
+            HudAction::SetWeatherCity(city) => {
+                self.live.city = city;
+                self.live.report = None;
+                let _ = self.library.set_setting("weather.city", &self.live.city);
+                self.live.next_fetch = Some(Instant::now());
+                self.live.in_flight = false;
+            }
             HudAction::SetSpeechRate(r) => {
                 self.speaker.rate = r.clamp(-5, 5);
                 let _ = self
@@ -934,6 +1013,38 @@ impl App {
         self.stats.at = Some(Instant::now());
     }
 
+    fn tea_heat(&self) -> f32 {
+        (1.0 - self.tea_poured.elapsed().as_secs_f32() / TEA_COOLS.as_secs_f32()).clamp(0.0, 1.0)
+    }
+
+    fn low_quality(&self) -> bool {
+        self.gfx
+            .as_ref()
+            .is_some_and(|g| g.governor.level() == render_3d::QualityLevel::Low)
+    }
+
+    /// The cat and the steam move slowly; they get a few frames a second, and none at
+    /// the lowest quality (to save power on weak PCs).
+    fn life_animating(&self) -> bool {
+        !self.low_quality() && (self.env.settings.cat || self.tea_heat() > 0.01)
+    }
+
+    /// Start a live weather fetch when one is due.
+    fn poll_live_weather(&mut self) {
+        let live = &mut self.live;
+        if !live.enabled || live.in_flight || live.city.trim().is_empty() {
+            return;
+        }
+        if live.next_fetch.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
+        live.in_flight = true;
+        if live.report.is_none() {
+            live.status = format!("Looking up the weather in {}…", live.city.trim());
+        }
+        crate::live_weather::fetch_in_background(live.city.clone(), self.proxy.clone());
+    }
+
     fn toggle_bookmark(&mut self) {
         if let Some(r) = &mut self.reader {
             if let Err(e) = r.toggle_bookmark(&self.library) {
@@ -1047,6 +1158,22 @@ impl App {
     fn on_mouse_button(&mut self, button: MouseButton, state: ElementState) {
         match (button, state) {
             (MouseButton::Left, ElementState::Pressed) => {
+                // The cat (a stroke makes it purr) and the mug (a fresh cup of tea).
+                let (origin, dir) = self.camera.ray(self.pointer.pos);
+                let (lo, hi) = render_3d::life::cat_bounds(&self.room);
+                if self.env.settings.cat && render_3d::ray_box(origin, dir, lo, hi).is_some() {
+                    if self.purr < 0.3 {
+                        self.audio.play(audio::Sfx::Purr);
+                    }
+                    self.purr = 1.0;
+                    return;
+                }
+                let (lo, hi) = render_3d::life::mug_bounds(&self.room);
+                if render_3d::ray_box(origin, dir, lo, hi).is_some() {
+                    self.tea_poured = Instant::now();
+                    self.set_status("A fresh cup of tea.");
+                    return;
+                }
                 // A recent book on the shelf: take it down and open it.
                 if let Some(i) = self.shelf_hover {
                     if let Some((path, _, _)) = self.shelf.get(i).cloned() {
@@ -1281,9 +1408,12 @@ impl App {
             self.on_focus_event(ev);
         }
         self.env.dim = self.focus.break_mix;
+        self.purr = (self.purr - dt / 4.5).max(0.0);
         self.drive_speech();
         self.refresh_stats();
         self.env.set_clock_hour(crate::room_settings::local_hour());
+        let southern = self.live.enabled && self.live.report.as_ref().is_some_and(|r| r.southern);
+        self.env.calendar_season = crate::room_settings::calendar_season(southern);
         let lighting_busy = self.env.update(dt);
         // Sound follows the room and the book.
         self.audio.set_ambience(crate::sounds::with_break(
@@ -1301,6 +1431,7 @@ impl App {
         }
 
         self.rebuild_marks();
+        let tea_heat = self.tea_heat();
         let Some(g) = &mut self.gfx else { return };
         let (w, h) = g.gpu.size();
         self.camera.set_viewport(Vec2::new(w as f32, h as f32));
@@ -1376,6 +1507,11 @@ impl App {
                 available: self.audio.is_available(),
                 muted: self.audio.muted(),
                 volume: self.audio.volume(),
+                radio: audio::Station::ALL
+                    .iter()
+                    .position(|s| *s == self.radio.0)
+                    .unwrap_or(0),
+                radio_volume: self.radio.1,
             },
             settings: ui_hud::SettingsView {
                 quality: self.prefs.quality_index(),
@@ -1386,6 +1522,11 @@ impl App {
                 frame_ms: g.governor.average_frame_ms(),
             },
             glass_active: glass_mode != render_3d::GlassMode::Off,
+            live_weather: ui_hud::LiveWeatherView {
+                enabled: self.live.enabled,
+                city: &self.live.city,
+                status: &self.live.status,
+            },
             pointer_label: self
                 .shelf_hover
                 .and_then(|i| self.shelf.get(i))
@@ -1494,6 +1635,12 @@ impl App {
                     .map_or(0.0, |b| crate::bookobj::wear(b.seconds)),
                 ribbons: &ribbons,
                 shelf: &shelf_books,
+                cat: self.env.settings.cat.then_some(self.purr),
+                steam: if g.governor.level() == render_3d::QualityLevel::Low {
+                    0.0
+                } else {
+                    tea_heat
+                },
             };
             // Quality level → anti-aliasing, shader detail and render scale.
             let level = g.governor.level();
@@ -1766,6 +1913,27 @@ impl ApplicationHandler<UserEvent> for App {
                     g.window.request_redraw();
                 }
             }
+            UserEvent::LiveWeather(result) => {
+                self.live.in_flight = false;
+                self.live.next_fetch = Some(Instant::now() + crate::live_weather::REFRESH);
+                match result {
+                    Ok(report) => {
+                        self.live.status = report.summary();
+                        if self.live.enabled {
+                            self.env.settings.weather = report.weather;
+                        }
+                        self.live.report = Some(report);
+                    }
+                    Err(e) => {
+                        self.live.status = format!("Couldn't get the weather: {e}");
+                        // Try again sooner after a failure.
+                        self.live.next_fetch = Some(Instant::now() + Duration::from_secs(120));
+                    }
+                }
+                if let Some(g) = &self.gfx {
+                    g.window.request_redraw();
+                }
+            }
             UserEvent::Update(status) => {
                 log::info!("update: {status:?}");
                 self.updates.set(status);
@@ -1866,6 +2034,7 @@ impl ApplicationHandler<UserEvent> for App {
             event_loop.exit();
             return;
         }
+        self.poll_live_weather();
         // Capped frame rate: wait until the next frame is due.
         if let Some(at) = self.next_frame_at {
             if Instant::now() >= at {
@@ -1879,15 +2048,12 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
         // Clocks (focus timer, read aloud, reading time) need a frame about once a second.
-        if self.focus.is_running() || self.read_aloud || self.reader.is_some() {
-            let at = self.last_frame
-                + Duration::from_millis(
-                    if self.focus.break_mix > 0.002 && self.focus.break_mix < 0.998 {
-                        100
-                    } else {
-                        1000
-                    },
-                );
+        let life = self.life_animating();
+        if self.focus.is_running() || self.read_aloud || self.reader.is_some() || life {
+            let fast = (self.focus.break_mix > 0.002 && self.focus.break_mix < 0.998)
+                || life
+                || self.purr > 0.0;
+            let at = self.last_frame + Duration::from_millis(if fast { 66 } else { 1000 });
             if Instant::now() >= at {
                 if let Some(g) = &self.gfx {
                     g.window.request_redraw();

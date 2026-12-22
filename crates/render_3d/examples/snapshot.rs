@@ -194,6 +194,33 @@ fn main() {
             None,
         ),
         (
+            "13_autumn_window",
+            16.0,
+            Weather::Cloudy,
+            true,
+            false,
+            Pose::Look(0.0, 0.05),
+            None,
+        ),
+        (
+            "14_winter_window_night_rain",
+            19.5,
+            Weather::Rain,
+            true,
+            false,
+            Pose::Look(0.0, 0.05),
+            None,
+        ),
+        (
+            "15_winter_snow_noon",
+            12.0,
+            Weather::Snow,
+            true,
+            false,
+            Pose::Look(0.0, 0.05),
+            None,
+        ),
+        (
             "11_closed_book",
             15.0,
             Weather::Clear,
@@ -302,6 +329,13 @@ fn main() {
             weather,
             lamp_on,
             ceiling_on,
+            season: if name.contains("autumn") {
+                render_3d::SeasonSetting::Autumn
+            } else if name.contains("winter") {
+                render_3d::SeasonSetting::Winter
+            } else {
+                render_3d::SeasonSetting::Summer
+            },
             ..Default::default()
         };
         let mut env = Environment::new(settings, hour);
@@ -346,6 +380,8 @@ fn main() {
             },
             ribbons: if closed { &[] } else { &ribbons },
             shelf: &shelf,
+            cat: Some(0.0),
+            steam: 1.0,
             left: if closed {
                 PageSlot::Endpaper
             } else {

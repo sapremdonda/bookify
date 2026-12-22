@@ -122,6 +122,22 @@ fn main() {
     render("switches", &out, 1.0, |s| {
         s.trigger(Sfx::Switch { on: true });
     });
+    // The radio's two generated stations.
+    for (name, station) in [
+        ("radio_lofi", audio::Station::Lofi),
+        ("radio_ambient", audio::Station::Ambient),
+    ] {
+        let t = std::time::Instant::now();
+        render(name, &out, 30.0, |s| {
+            s.radio.set_station(station);
+            s.radio_volume = 1.0;
+        });
+        println!(
+            "  ({name}: 30 s rendered in {:.0} ms)",
+            t.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    render("purr", &out, 5.0, |s| s.trigger(Sfx::Purr));
     // A reading scene: night crickets, a page turn every 2 s, the lamp switched off at the end.
     render("scene_night_reading", &out, 8.0, |s| {
         s.set_ambience(Ambience {

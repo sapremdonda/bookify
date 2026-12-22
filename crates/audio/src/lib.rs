@@ -9,6 +9,7 @@
 //! thread never blocks on it: changes are posted to a small shared
 //! struct that the audio callback picks up with `try_lock` at the start of each buffer.
 
+pub mod radio;
 pub mod samples;
 pub mod synth;
 
@@ -23,6 +24,7 @@ use std::sync::{mpsc, Arc};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::Mutex;
 
+pub use radio::Station;
 pub use samples::{SampleBank, Slot};
 pub use synth::{Ambience, Sfx, Synth};
 
@@ -33,6 +35,7 @@ struct Control {
     volume: Option<f32>,
     muted: Option<bool>,
     bank: Option<Arc<SampleBank>>,
+    radio: Option<(Station, f32)>,
 }
 
 pub struct Audio {
@@ -161,6 +164,11 @@ impl Audio {
         self.volume
     }
 
+    /// Tune the radio (or turn it off) and set its own volume (under the master volume).
+    pub fn set_radio(&mut self, station: Station, volume: f32) {
+        self.control.lock().radio = Some((station, volume.clamp(0.0, 1.0)));
+    }
+
     pub fn set_volume(&mut self, volume: f32) {
         self.volume = volume.clamp(0.0, 1.0);
         self.control.lock().volume = Some(self.volume);
@@ -225,6 +233,10 @@ impl Callback {
             }
             if let Some(bank) = c.bank.take() {
                 self.synth.set_bank(bank);
+            }
+            if let Some((station, volume)) = c.radio.take() {
+                self.synth.radio.set_station(station);
+                self.synth.radio_volume = volume;
             }
             for s in c.sfx.drain(..) {
                 self.synth.trigger(s);
