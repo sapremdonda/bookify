@@ -1,6 +1,8 @@
 # Bookify
 
-Bookify is a local-first desktop reader for Windows that opens PDFs, EPUB e-books and CBZ comics as a 3D book, lying open on a desk in a small study bedroom. Pages bend and turn as you drag them, click them, scroll or press the arrow keys. You can lean back and look around the room, watch the sky and weather through the window, and switch the desk lamp and ceiling light. It is written in Rust (wgpu, winit, egui, PDFium and SQLite) and runs fully offline. Reading progress, bookmarks, per-page notes and room settings are stored in a SQLite file on your machine.
+Bookify is a local-first desktop reader for Windows that opens PDFs, EPUB e-books and CBZ comics as a 3D book on a desk. The book starts shut; lift the cover and the pages bend and turn as you drag them, click them, scroll or press the arrow keys. Read in a study bedroom, a library, a café, a log cabin or a train carriage. Lean back to look around, watch the seasons and weather through the window (the real weather of your town, if you like), switch the lamps, stroke the cat and put the radio on. Search, highlight, take notes, review flashcards, time focus sessions and have pages read aloud.
+
+It is written in Rust (wgpu, winit, egui, PDFium and SQLite). Everything stays on your machine in a SQLite file: progress, bookmarks, notes, highlights, reading statistics and settings. The only network use is the auto-updater and, if you turn it on, live weather.
 
 ![Reading view with the contents sidebar](docs/img/reader.jpg)
 
@@ -94,29 +96,43 @@ Release builds use the Windows GUI subsystem, so no console window opens. Debug 
 bookify/
 ├── Cargo.toml              workspace + pinned [workspace.dependencies]
 ├── .cargo/config.toml      BOOKIFY_PDFIUM_DIR=vendor/pdfium for cargo run/test
+├── assets/                 sounds/ (CC0 recordings), fonts/ (Literata, OFL)
+├── installer/              Inno Setup script for Bookify-Setup-x64.exe
 ├── scripts/                fetch-pdfium.ps1 / .sh, package-windows.ps1
 └── crates/
-    ├── pdf_loader/   PDF → RGBA bitmaps
-    │     pdfium_backend.rs  PDFium via pdfium-render (dynamic DLL, outline/TOC, metadata)
+    ├── pdf_loader/   books → RGBA bitmaps and page text
+    │     formats.rs         picks the reader by file type (PDF, EPUB, CBZ)
+    │     pdfium_backend.rs  PDFium via pdfium-render (dynamic DLL, outline/TOC, text)
+    │     epub.rs, html.rs   EPUB package, chapters and table of contents
+    │     typeset.rs         lays EPUB text and pictures out as pages, draws them
+    │     cbz.rs             comic archives (pictures in natural order)
+    │     text.rs            page text with character boxes: search, selection
     │     demo_backend.rs    procedural pages (--demo, tests)
     │     engine.rs          raster thread, priority queue that drops stale requests, events
     │     mips.rs            rayon-parallel, linear-light mip chain
     │     cache.rs           byte-budget LRU of rendered pages (RAM)
     ├── render_3d/    wgpu renderer
-    │     geometry.rs        page stacks + gutter dip, cover, desk, page-curl deformation
+    │     geometry.rs        page stacks + gutter dip, desk, page-curl deformation
+    │     props.rs           hinged front cover and cover art, ribbons, shelf spines
+    │     life.rs            the cat, steam from the mug
     │     page_turn.rs       drag / flick / click / key turn state machine (+ flip queue)
     │     camera.rs          reading orbit (pan, cursor-anchored zoom) + seated look-around
-    │     environment.rs     time of day (or your clock), weather, lamp & ceiling light
-    │     room.rs            the study: walls, window, desk, lamp, chair, bed, shelf, props
+    │     environment.rs     time of day, seasons, weather, lamp & ceiling light
+    │     room.rs            the rooms (bedroom, library, café, cabin, train) and props
+    │     quality.rs         Low/Medium/High quality and the Auto governor
+    │     post.rs            off-screen scene, blur pyramid, liquid-glass panels
     │     texture_cache.rs   GPU page textures (with mipmaps), VRAM-budget LRU
-    │     renderer.rs        pipeline, MSAA, per-frame buffers & draws
-    │     shaders/book.wgsl  paper, cloth, page-edge, desk materials; crease AO; turn shadow
+    │     renderer.rs        pipelines, MSAA, per-frame buffers & draws
+    │     shaders/           book.wgsl (materials, sky, window views), post, glass
     ├── book_state/   reading state
     │     spread.rs          page ↔ spread mapping (page 0 on the right, covers)
-    │     library.rs         SQLite: books/shelf, progress, bookmarks, notes, migrations
-    ├── ui_hud/       egui overlay (no app deps): nav bar, page jump, TOC, bookmarks, notes, shelf
+    │     library.rs         SQLite: books/shelf, progress, bookmarks, notes, highlights
+    │     study.rs           reading time per day, spaced-repetition flashcards
+    ├── ui_hud/       egui overlay (no app deps): bars, panels, layout, study and reading tools
+    ├── audio/        sound on its own thread: recordings + synthesised weather, rooms, radio
     ├── updater/      self-update from GitHub releases: check, download, verify, stage, apply
     └── app/          binary `bookify`: winit loop, wgpu surface, egui glue, input, wiring
+                      (reader, annotations/export, study, speech, live weather, book object)
 ```
 
 ### Data flow
@@ -176,6 +192,9 @@ docx-rs           = "0.4.22"                # Word export
 image             = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
 ab_glyph          = "0.2.33"                # EPUB typesetting
 roxmltree         = "0.21.3"                # EPUB package files
+cpal              = "0.18.2"                # sound output
+symphonia         = { version = "0.5.5", default-features = false, features = ["ogg", "vorbis", "wav", "pcm", "flac", "mp3"] }
+chrono            = { version = "0.4.46", default-features = false, features = ["clock"] }
 ureq              = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "platform-verifier", "gzip"] }
 rustls            = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 zip               = { version = "9.10.0", default-features = false, features = ["deflate"] }
@@ -223,7 +242,27 @@ env_logger        = "0.11.13"
 | `D` | Dark-ink pages (light text on dark paper) |
 | `F11`, `Esc` | Fullscreen; close every open panel |
 
-The HUD has a top bar (open, shelf, contents and notes, bookmark, room, lamp, look around, zoom, help) and a bottom navigator (first/previous/next/last, page slider, *go to page* box). The **Reading tools** window has four tabs: the PDF outline (TOC), your bookmarks, your highlights, and a note editor for each visible page plus a list of all notes. The **Shelf** lists recently opened books with their progress. The **🏠 Room** panel sets the time of day (follow your computer's clock, or pick an hour), the weather, the desk lamp and ceiling light brightness, and "night paper" (warmer, softer pages for reading in the dark).
+The HUD has a **top bar** and, with a book open, a **bottom navigator** (first/previous/next/last, page slider, *go to page* box). The top bar wraps onto a second row in narrow windows or at large UI sizes. It holds:
+
+* **Books:** Open, Shelf, the book's title and ☰ Contents & notes.
+* **Reading tools:** 🔍 Search, 🖊 Highlight (with the pen colours and the Eraser when it's on) and Bookmark.
+* **Room and view:** 🏠 Room, the lamp, Look around and zoom.
+* **Study:** ⏱ focus timer, 📊 statistics, 🃏 flashcards and 🎧 read aloud.
+* **Settings and help:** ⚙ Settings and ❓ help with controls and updates.
+
+Panels:
+
+* **Reading tools** has four tabs: the table of contents, your bookmarks, your highlights, and a note editor for each visible page plus a list of all notes.
+* **Shelf** lists recently opened books with their progress.
+* **🏠 Room** chooses where you read, the time of day, the weather (or live weather), the season, the lights, paper modes, the cat, sound and the radio.
+
+**How panels are laid out.** Panels open in the space between the top bar and the bottom navigator, in three places:
+
+* **Left:** Room and Search.
+* **Centre:** Shelf, Controls, Focus timer, Statistics and Flashcards.
+* **Right:** Reading tools and Settings.
+
+Opening a panel closes any other in the same place, so panels never stack on top of each other. In windows narrower than about 1200 points (for example 1366×768 at 150 % scaling), the centre and the sides take turns too. Tall panels scroll instead of running off screen. Status messages appear just above the bottom navigator.
 
 ### The book on the desk
 
@@ -319,13 +358,13 @@ To hear the synthesised fallbacks without the app: `cargo run -p audio --example
 
 | Table | Columns |
 |---|---|
-| `books` | `path` (unique, canonical), `title`, `page_count`, `file_size`, `current_page`, `last_opened` |
+| `books` | `path` (unique, canonical), `title`, `page_count`, `file_size`, `current_page`, `last_opened`, `cover_rgb` (cover colour from the first page) |
 | `bookmarks` | `book_id → books`, `page`, `label` (nearest TOC heading), unique per page |
 | `notes` | `book_id → books`, `page`, `body`, `created_at`, `updated_at`, unique per page |
 | `reading_log` | `book_id → books`, `day` (local day number), `seconds`, `pages` |
 | `cards` | `highlight_id → highlights`, `due` (day), `interval`, `ease`, `reps`, `lapses` |
 | `highlights` | `book_id → books`, `page`, `start`/`end` (character range on the page), `text`, `color`, `note`, `created_at` |
-| `settings` | `key`, `value`: room settings (`room.weather`, `room.lamp_on`, `room.hour`, …), graphics and UI preferences, window placement, highlighter pen |
+| `settings` | `key`, `value`: room settings (`room.theme`, `room.weather`, `room.season`, `room.lamp_on`, `room.cat`, …), live weather (`weather.live`, `weather.city`), radio, focus timer, read-aloud speed, graphics and UI preferences, window placement, highlighter pen |
 
 The schema is versioned with `PRAGMA user_version` (append to `MIGRATIONS` in `library.rs`). WAL mode is on, and foreign keys cascade when a book is removed from the shelf.
 
@@ -351,7 +390,7 @@ These examples also work on machines without a GPU. On Linux, install a software
 ### TODO markers (tuning and polish)
 
 * `render_3d/src/geometry.rs`: rows bend independently, so very diagonal corner drags shear the sheet slightly. Possible fixes are a cone or cylinder deformation, or moving the curl into a vertex shader.
-* `render_3d/src/shaders/book.wgsl`: replace the analytic turn shadow with a shadow map; add an optional inverted night mode.
+* `render_3d/src/shaders/book.wgsl`: replace the analytic turn shadow with a shadow map.
 * `render_3d/src/texture_cache.rs`: size the VRAM budget from the adapter; pin on-screen pages.
 * `pdf_loader/src/pdfium_backend.rs`: password prompt for encrypted PDFs; static PDFium linking.
 * `pdf_loader/src/engine.rs`: render tiles instead of whole pages beyond the top resolution tier.
