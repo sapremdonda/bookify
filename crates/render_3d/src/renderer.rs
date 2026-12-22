@@ -977,7 +977,14 @@ impl BookRenderer {
             pass.set_bind_group(3, tex, &[]);
             mesh.draw(&mut pass);
         }
-        // See-through effects last, over everything solid.
+        if let (true, Some(t)) = (self.turning_visible, scene.turning) {
+            pass.set_bind_group(1, &self.obj_turning.bind_group, &[]);
+            pass.set_bind_group(2, tex(t.front), &[]);
+            pass.set_bind_group(3, tex(t.back), &[]);
+            self.mesh_turning.draw(&mut pass);
+        }
+        // See-through effects last, over everything solid (this switches pipeline, so
+        // nothing opaque may be drawn after it).
         if scene.steam > 0.01 {
             let fx = self
                 .fx_pipelines
@@ -990,12 +997,6 @@ impl BookRenderer {
             pass.set_bind_group(2, &self.blank_bg, &[]);
             pass.set_bind_group(3, &self.blank_bg, &[]);
             self.mesh_steam.draw(&mut pass);
-        }
-        if let (true, Some(t)) = (self.turning_visible, scene.turning) {
-            pass.set_bind_group(1, &self.obj_turning.bind_group, &[]);
-            pass.set_bind_group(2, tex(t.front), &[]);
-            pass.set_bind_group(3, tex(t.back), &[]);
-            self.mesh_turning.draw(&mut pass);
         }
     }
 
