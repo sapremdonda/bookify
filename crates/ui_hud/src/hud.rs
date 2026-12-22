@@ -4,7 +4,7 @@ mod reading;
 mod study;
 
 pub use reading::{
-    pen_color32, ExportFormat, HighlightItem, ReadingView, SearchItem, HIGHLIGHT_COLORS,
+    pen_color32, ExportFormat, HighlightItem, ReadingView, SearchItem, ERASER, HIGHLIGHT_COLORS,
 };
 pub use study::{fmt_duration, CardView, FocusPhase, FocusView, StatsView, StudyView};
 
@@ -330,6 +330,28 @@ impl Hud {
         ctx.egui_wants_keyboard_input()
     }
 
+    /// Close every panel and window (Esc). Returns whether anything was open.
+    pub fn close_panels(&mut self) -> bool {
+        let flags = [
+            &mut self.sidebar_open,
+            &mut self.shelf_open,
+            &mut self.help_open,
+            &mut self.room_open,
+            &mut self.settings_open,
+            &mut self.search_open,
+            &mut self.focus_open,
+            &mut self.stats_open,
+            &mut self.cards_open,
+        ];
+        let mut any = false;
+        for f in flags {
+            any |= *f;
+            *f = false;
+        }
+        self.card_revealed = false;
+        any
+    }
+
     /// Show a page's note in the sidebar (clicking its sticky note on the page).
     pub fn show_note(&mut self, page: u32) {
         self.visible = true;
@@ -406,17 +428,16 @@ impl Hud {
         }
 
         self.top_bar(&ctx, model, &mut actions);
-        match model.book {
-            Some(book) => {
-                self.bottom_bar(&ctx, model.night, &book, &mut actions);
-                if self.sidebar_open {
-                    self.sidebar(&ctx, model.night, &book, &mut actions);
-                }
-                if self.search_open {
-                    self.search_window(&ctx, model.night, &book.reading, &mut actions);
-                }
+        // With no book the shelf opens at start and when a book is closed, but the reader
+        // may close it to look at the room.
+        if let Some(book) = model.book {
+            self.bottom_bar(&ctx, model.night, &book, &mut actions);
+            if self.sidebar_open {
+                self.sidebar(&ctx, model.night, &book, &mut actions);
             }
-            None => self.shelf_open = true,
+            if self.search_open {
+                self.search_window(&ctx, model.night, &book.reading, &mut actions);
+            }
         }
         if self.shelf_open {
             self.shelf(&ctx, model, &mut actions);
@@ -637,6 +658,7 @@ impl Hud {
         book: &BookView<'_>,
         actions: &mut Vec<HudAction>,
     ) {
+        let mut open = self.sidebar_open;
         egui::Window::new("Reading tools")
             .anchor(Align2::RIGHT_TOP, Vec2::new(-10.0, 60.0))
             .default_width(300.0)
@@ -644,7 +666,7 @@ impl Hud {
             .resizable(true)
             .collapsible(false)
             .frame(overlay_frame(night))
-            .open(&mut self.sidebar_open.clone())
+            .open(&mut open)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.tab, SidebarTab::Contents, "Contents");
@@ -674,6 +696,7 @@ impl Hud {
                         SidebarTab::Notes => self.notes(ui, book, actions),
                     });
             });
+        self.sidebar_open = open;
     }
 
     fn contents(ui: &mut Ui, book: &BookView<'_>, actions: &mut Vec<HudAction>) {
@@ -1247,7 +1270,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_without_a_book_and_opens_shelf() {
+    fn renders_without_a_book_and_shelf_stays_closed() {
         let mut hud = Hud::new();
         hud.shelf_open = false;
         let model = HudModel {
@@ -1267,7 +1290,8 @@ mod tests {
             study: StudyView::default(),
         };
         assert!(run(&mut hud, &model).is_empty());
-        assert!(hud.shelf_open);
+        // Closed by the reader: it stays closed (its ✕ works with no book open).
+        assert!(!hud.shelf_open);
     }
 
     #[test]
@@ -1447,5 +1471,78 @@ mod tests {
             missing.is_empty(),
             "glyphs missing from the fonts: {missing:?}"
         );
+    }
+
+    /// Clicking a window's ✕ must close it, for every window in the HUD.
+    #[test]
+    fn every_close_button_closes_its_window() {
+        type Flag = fn(&mut Hud) -> &mut bool;
+        let windows: [(&str, Flag); 9] = [
+            ("Reading tools", |h| &mut h.sidebar_open),
+            ("📚 Recent books", |h| &mut h.shelf_open),
+            ("Controls", |h| &mut h.help_open),
+            ("⚙ Settings", |h| &mut h.settings_open),
+            ("🏠 Room", |h| &mut h.room_open),
+            ("Search", |h| &mut h.search_open),
+            ("⏱ Focus timer", |h| &mut h.focus_open),
+            ("📊 Reading statistics", |h| &mut h.stats_open),
+            ("🃏 Flashcards", |h| &mut h.cards_open),
+        ];
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+        let input = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        for (title, flag) in windows {
+            let mut hud = Hud::new();
+            hud.shelf_open = false;
+            *flag(&mut hud) = true;
+            let book = test_book();
+            let model = model_with(Some(book));
+            let ctx = egui::Context::default();
+            let frame = |hud: &mut Hud, events: Vec<egui::Event>| {
+                ctx.run_ui(input(events), |ui| {
+                    hud.ui(ui, &model);
+                })
+                .drop_without_applying_deltas();
+            };
+            frame(&mut hud, vec![]);
+            frame(&mut hud, vec![]);
+            // The window is the tallest panel on screen (the bars are short).
+            let rect = ctx
+                .memory(|m| {
+                    m.areas()
+                        .visible_layer_ids()
+                        .into_iter()
+                        .filter(|l| l.order == egui::Order::Middle)
+                        .filter_map(|l| m.area_rect(l.id))
+                        .filter(|r| r.height() > 110.0)
+                        .max_by(|a, b| a.area().total_cmp(&b.area()))
+                })
+                .unwrap_or_else(|| panic!("{title}: window not shown"));
+            // The ✕ sits in the title bar's right end: try points there.
+            let mut closed = false;
+            'search: for dy in (6..34).step_by(3) {
+                for dx in (6..40).step_by(3) {
+                    let pos = egui::pos2(rect.right() - dx as f32, rect.top() + dy as f32);
+                    let button = |pressed| egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    };
+                    frame(&mut hud, vec![egui::Event::PointerMoved(pos)]);
+                    frame(&mut hud, vec![button(true)]);
+                    frame(&mut hud, vec![button(false)]);
+                    frame(&mut hud, vec![]);
+                    if !*flag(&mut hud) {
+                        closed = true;
+                        break 'search;
+                    }
+                }
+            }
+            assert!(closed, "{title}: clicking ✕ did not close it");
+        }
     }
 }

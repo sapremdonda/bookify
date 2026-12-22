@@ -221,7 +221,7 @@ env_logger        = "0.11.13"
 | `T` | Focus timer |
 | `R` | Read aloud (turns the pages as it goes) |
 | `D` | Dark-ink pages (light text on dark paper) |
-| `F11`, `Esc` | Fullscreen; close panels |
+| `F11`, `Esc` | Fullscreen; close every open panel |
 
 The HUD has a top bar (open, shelf, contents and notes, bookmark, room, lamp, look around, zoom, help) and a bottom navigator (first/previous/next/last, page slider, *go to page* box). The **Reading tools** window has four tabs: the PDF outline (TOC), your bookmarks, your highlights, and a note editor for each visible page plus a list of all notes. The **Shelf** lists recently opened books with their progress. The **🏠 Room** panel sets the time of day (follow your computer's clock, or pick an hour), the weather, the desk lamp and ceiling light brightness, and "night paper" (warmer, softer pages for reading in the dark).
 
@@ -236,7 +236,7 @@ The installer can add Bookify to the "Open with" menu for each type without taki
 ### Search, highlights and notes
 
 * **🔍 Search** (`Ctrl+F`) looks through the whole book as you type. Every match glows orange on the page, and the list shows each match with its page and some text around it. Click a match to go there. Bookify reads a book's text in the background when you open it, starting at your page, so a big book is searchable within seconds. Scanned PDFs (pictures of pages with no text layer) can't be searched or highlighted.
-* **🖊 Highlight** (`Ctrl+H`, or hold `Shift` at any time) turns a drag on the page into a text selection. Releasing the mouse saves the highlight in the chosen pen colour: yellow, green, blue or pink. In the **Highlights** tab you can recolour a highlight, add a note to it, jump to its page or remove it.
+* **🖊 Highlight** (`Ctrl+H`, or hold `Shift` at any time) turns a drag on the page into a text selection. Releasing the mouse saves the highlight in the chosen pen colour: yellow, green, blue or pink. Highlighting over a highlight of the same colour joins them into one (colours never stack up darker), and a different colour replaces the part it covers. The **Eraser** pen removes highlighting: drag over part of a highlight to erase just that part, or click a highlight to remove it. In the **Highlights** tab you can recolour a highlight, add a note to it, jump to its page or remove it.
 * **Page notes** show up as a sticky note in the page's top-right corner. Click it to open the note.
 * **Export** (Highlights or Notes tab) saves every highlight, highlight note and page note, grouped by page, as **Markdown** (`.md`) or a **Word document** (`.docx`).
 

@@ -492,7 +492,11 @@ impl App {
                 self.selection = None;
             }
             HudAction::SetPenColor(c) => {
-                self.pen_color = c % ui_hud::HIGHLIGHT_COLORS.len() as u8;
+                self.pen_color = if c == ui_hud::ERASER {
+                    c
+                } else {
+                    c % ui_hud::HIGHLIGHT_COLORS.len() as u8
+                };
                 self.highlighter = true;
                 let _ = self
                     .library
@@ -698,24 +702,52 @@ impl App {
             return;
         };
         let Some(r) = &mut self.reader else { return };
-        let Some(t) = r.text.get(&sel.page) else {
+        let Some(t) = r.text.get(&sel.page).cloned() else {
             return;
         };
         let (a, b) = sel.range();
-        let (a, b) = t.expand_to_words(a, b);
-        let text = t.text_range(a, b);
-        let text = text.trim();
-        if text.chars().count() < 2 {
+        let eraser = self.pen_color == ui_hud::ERASER;
+        let pen = if eraser {
+            crate::annotations::Pen::Eraser
+        } else {
+            crate::annotations::Pen::Color(self.pen_color)
+        };
+        let (a, b) = if eraser && b - a <= 1 {
+            // A click with the eraser removes the whole highlight under it.
+            match r
+                .highlights
+                .iter()
+                .find(|h| h.page == sel.page && (h.start as usize) <= a && a < h.end as usize)
+            {
+                Some(h) => (h.start as usize, h.end as usize),
+                None => return,
+            }
+        } else {
+            t.expand_to_words(a, b)
+        };
+        if !eraser && t.text_range(a, b).trim().chars().count() < 2 {
             return;
         }
-        let result = self.library.add_highlight(
-            r.book_id,
-            sel.page,
-            a as u32,
-            b as u32,
-            text,
-            self.pen_color,
-        );
+        let edit =
+            crate::annotations::plan_stroke(&r.highlights, sel.page, a as u32, b as u32, pen);
+        let text = |s: u32, e: u32| t.text_range(s as usize, e as usize);
+        let lib = &self.library;
+        let book = r.book_id;
+        let result = (|| -> Result<(), book_state::LibraryError> {
+            for id in &edit.delete {
+                lib.delete_highlight(*id)?;
+            }
+            for &(id, s, e) in &edit.resize {
+                lib.set_highlight_range(id, s, e, &text(s, e))?;
+            }
+            for (s, e, color, note) in &edit.insert {
+                let id = lib.add_highlight(book, sel.page, *s, *e, &text(*s, *e), *color)?;
+                if !note.is_empty() {
+                    lib.set_highlight_note(id, note)?;
+                }
+            }
+            Ok(())
+        })();
         self.after_highlight_change(result);
     }
 
@@ -921,15 +953,12 @@ impl App {
                     self.selection = None;
                 } else if self.highlighter {
                     self.highlighter = false;
-                } else if self.hud.sidebar_open || self.hud.help_open || self.hud.search_open {
-                    self.hud.sidebar_open = false;
-                    self.hud.help_open = false;
-                    if self.hud.search_open {
-                        self.hud.search_open = false;
+                } else {
+                    let had_search = self.hud.search_open;
+                    self.hud.close_panels();
+                    if had_search {
                         self.apply(HudAction::Search(String::new()));
                     }
-                } else if self.reader.is_some() {
-                    self.hud.shelf_open = false;
                 }
             }
             Key::Character(c) => match c.as_str() {
@@ -1339,6 +1368,12 @@ impl App {
                 left,
                 right,
                 turning,
+                cover_angle: 0.0,
+                cover_color: None,
+                cover_art: None,
+                wear: 0.0,
+                ribbons: &[],
+                shelf: &[],
             };
             // Quality level → anti-aliasing, shader detail and render scale.
             let level = g.governor.level();
@@ -1627,8 +1662,19 @@ impl ApplicationHandler<UserEvent> for App {
         if response.repaint {
             g.window.request_redraw();
         }
-        let egui_pointer =
-            g.egui_ctx.egui_wants_pointer_input() || g.egui_ctx.is_pointer_over_egui();
+        // Is the pointer on the HUD? Use where it is *now*: egui's own answer is from the
+        // last frame, so a quick click right after leaving a button would be lost.
+        let ppp = g.egui_ctx.pixels_per_point();
+        let pos = match &event {
+            WindowEvent::CursorMoved { position, .. } => {
+                Vec2::new(position.x as f32, position.y as f32)
+            }
+            _ => self.pointer.pos,
+        };
+        let egui_pointer = g.egui_ctx.egui_is_using_pointer()
+            || g.egui_ctx
+                .layer_id_at(egui::pos2(pos.x / ppp, pos.y / ppp))
+                .is_some_and(|l| l.order != egui::Order::Background);
         let egui_keyboard = g.egui_ctx.egui_wants_keyboard_input();
         let window = g.window.clone();
         if matches!(

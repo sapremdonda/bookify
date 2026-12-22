@@ -549,20 +549,6 @@ pub fn build_block_walls(geom: &BookGeometry, mesh: &mut Mesh) {
 }
 
 /// Hard-cover boards and spine, lying under the pages.
-pub fn build_cover(geom: &BookGeometry, mesh: &mut Mesh) {
-    mesh.clear();
-    let ext = geom.cover_half_extents();
-    let t = geom.cover_thickness;
-    let hinge = 0.012;
-    mesh.cuboid(Vec3::new(-ext.x, -ext.y, -t), Vec3::new(-hinge, ext.y, 0.0));
-    mesh.cuboid(Vec3::new(hinge, -ext.y, -t), Vec3::new(ext.x, ext.y, 0.0));
-    // Spine: slightly lower and wider so the gutter has something dark underneath.
-    mesh.cuboid(
-        Vec3::new(-hinge * 1.6, -ext.y, -t - 0.004),
-        Vec3::new(hinge * 1.6, ext.y, -0.002),
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

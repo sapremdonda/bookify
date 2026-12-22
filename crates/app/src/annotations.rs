@@ -20,6 +20,111 @@ pub const STICKY_COLOR: [f32; 3] = [1.0, 0.86, 0.38];
 /// Where a page's sticky note sits (top-right margin).
 pub const STICKY_RECT: [f32; 4] = [0.7, 0.025, 0.93, 0.15];
 
+/// What a highlighter stroke does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pen {
+    Color(u8),
+    Eraser,
+}
+
+/// Changes to a page's highlights for one stroke over `start..end`.
+#[derive(Debug, Default, PartialEq)]
+pub struct StrokeEdit {
+    pub delete: Vec<i64>,
+    /// (highlight, new start, new end)
+    pub resize: Vec<(i64, u32, u32)>,
+    /// (start, end, colour, note): new highlights (the stroke itself, or the right-hand
+    /// piece of a highlight that was cut in two).
+    pub insert: Vec<(u32, u32, u8, String)>,
+}
+
+/// Plan a stroke so highlights never overlap: a pen merges with highlights of the same
+/// colour that it touches and takes the overlapped text from other colours; the eraser
+/// removes the overlapped text, splitting a highlight if the stroke is in its middle.
+pub fn plan_stroke(
+    existing: &[Highlight],
+    page: u32,
+    start: u32,
+    end: u32,
+    pen: Pen,
+) -> StrokeEdit {
+    let mut edit = StrokeEdit::default();
+    let on_page: Vec<&Highlight> = existing.iter().filter(|h| h.page == page).collect();
+    let (mut a, mut b) = (start.min(end), start.max(end));
+    let mut notes: Vec<String> = Vec::new();
+    if let Pen::Color(c) = pen {
+        // Grow over every same-colour highlight it touches (repeat: merging can reach more).
+        let mut merged: Vec<i64> = Vec::new();
+        loop {
+            let mut grew = false;
+            for h in &on_page {
+                if h.color == c && !merged.contains(&h.id) && h.start <= b && a <= h.end {
+                    a = a.min(h.start);
+                    b = b.max(h.end);
+                    merged.push(h.id);
+                    if !h.note.trim().is_empty() {
+                        notes.push(h.note.trim().to_owned());
+                    }
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        edit.delete.extend(merged);
+    }
+    for h in &on_page {
+        if edit.delete.contains(&h.id) || h.end <= a || b <= h.start {
+            continue;
+        }
+        let left = h.start < a;
+        let right = b < h.end;
+        match (left, right) {
+            (false, false) => edit.delete.push(h.id),
+            (true, false) => edit.resize.push((h.id, h.start, a)),
+            (false, true) => edit.resize.push((h.id, b, h.end)),
+            (true, true) => {
+                edit.resize.push((h.id, h.start, a));
+                edit.insert.push((b, h.end, h.color, h.note.clone()));
+            }
+        }
+    }
+    if let Pen::Color(c) = pen {
+        edit.insert.push((a, b, c, notes.join("\n")));
+    }
+    edit
+}
+
+/// Overlapping highlights of the same colour (made before strokes merged), as groups
+/// to merge: (kept highlight, merged start, end, highlights to delete).
+pub fn overlapping_groups(highlights: &[Highlight]) -> Vec<(i64, u32, u32, Vec<i64>)> {
+    let mut sorted: Vec<&Highlight> = highlights.iter().collect();
+    sorted.sort_by_key(|h| (h.page, h.color, h.start, h.id));
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < sorted.len() {
+        let first = sorted[i];
+        let mut end = first.end;
+        let mut extra = Vec::new();
+        let mut j = i + 1;
+        while j < sorted.len()
+            && sorted[j].page == first.page
+            && sorted[j].color == first.color
+            && sorted[j].start < end
+        {
+            end = end.max(sorted[j].end);
+            extra.push(sorted[j].id);
+            j += 1;
+        }
+        if !extra.is_empty() {
+            out.push((first.id, first.start, end, extra));
+        }
+        i = j;
+    }
+    out
+}
+
 /// Text being selected with the highlighter.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Selection {
@@ -212,6 +317,63 @@ mod tests {
             note: note.into(),
             created_at: 0,
         }
+    }
+
+    fn h(id: i64, start: u32, end: u32, color: u8) -> Highlight {
+        Highlight {
+            id,
+            page: 1,
+            start,
+            end,
+            text: String::new(),
+            color,
+            note: String::new(),
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn same_colour_strokes_merge_instead_of_stacking() {
+        let ex = [h(1, 10, 20, 0), h(2, 30, 40, 0)];
+        let e = plan_stroke(&ex, 1, 15, 32, Pen::Color(0));
+        assert_eq!(e.delete, [1, 2]);
+        assert_eq!(e.insert, [(10, 40, 0, String::new())]);
+        // A stroke inside an existing highlight just keeps it (one highlight).
+        let e = plan_stroke(&ex, 1, 12, 14, Pen::Color(0));
+        assert_eq!((e.delete.as_slice(), e.insert.len()), (&[1][..], 1));
+        assert_eq!(e.insert[0].0..e.insert[0].1, 10..20);
+    }
+
+    #[test]
+    fn finds_old_stacked_highlights() {
+        let ex = [
+            h(1, 10, 20, 0),
+            h(2, 15, 25, 0),
+            h(3, 15, 25, 1),
+            h(4, 30, 31, 0),
+        ];
+        assert_eq!(overlapping_groups(&ex), [(1, 10, 25, vec![2])]);
+    }
+
+    #[test]
+    fn other_colours_are_trimmed_and_eraser_splits() {
+        let ex = [h(1, 10, 30, 1)];
+        let e = plan_stroke(&ex, 1, 15, 20, Pen::Color(2));
+        assert_eq!(e.resize, [(1, 10, 15)]);
+        assert_eq!(
+            e.insert,
+            [(20, 30, 1, String::new()), (15, 20, 2, String::new())]
+        );
+        let e = plan_stroke(&ex, 1, 25, 40, Pen::Eraser);
+        assert_eq!(e.resize, [(1, 10, 25)]);
+        assert!(e.insert.is_empty());
+        let e = plan_stroke(&ex, 1, 0, 99, Pen::Eraser);
+        assert_eq!(e.delete, [1]);
+        // Other pages are untouched.
+        assert_eq!(
+            plan_stroke(&ex, 2, 0, 99, Pen::Eraser),
+            StrokeEdit::default()
+        );
     }
 
     #[test]

@@ -8,11 +8,12 @@
 
 use std::path::PathBuf;
 
-use glam::Vec2;
+use glam::{Vec2, Vec3};
 use pdf_loader::{build_mip_chain, DemoRasterizer, PageImage, PageKey, Rasterizer, ResolutionTier};
 use render_3d::{
     BookGeometry, BookRenderer, BookScene, Camera, CameraMode, CurlParams, EnvSettings,
-    Environment, MarkKind, PageMark, PageSlot, RoomLayout, TurnDir, TurningSheet, Weather,
+    Environment, MarkKind, PageMark, PageSlot, Ribbon, RibbonPlace, RoomLayout, ShelfBook, TurnDir,
+    TurningSheet, Weather,
 };
 
 const W: u32 = 1280;
@@ -193,6 +194,24 @@ fn main() {
             None,
         ),
         (
+            "11_closed_book",
+            15.0,
+            Weather::Clear,
+            true,
+            false,
+            Pose::Orbit(0.0, 0.9, 3.2),
+            None,
+        ),
+        (
+            "12_cover_opening",
+            15.0,
+            Weather::Clear,
+            true,
+            false,
+            Pose::Orbit(0.5, 0.6, 3.6),
+            None,
+        ),
+        (
             "10_orbit_side_noon",
             12.5,
             Weather::Cloudy,
@@ -243,7 +262,40 @@ fn main() {
             kind: MarkKind::Highlight,
         }],
     );
+    let ribbons = [
+        Ribbon {
+            color: Vec3::new(0.55, 0.05, 0.06),
+            place: RibbonPlace::OnRight,
+        },
+        Ribbon {
+            color: Vec3::new(0.06, 0.16, 0.45),
+            place: RibbonPlace::InLeft(0.4),
+        },
+        Ribbon {
+            color: Vec3::new(0.08, 0.32, 0.12),
+            place: RibbonPlace::InRight(0.6),
+        },
+    ];
+    let shelf: Vec<ShelfBook> = (0..9)
+        .map(|i| ShelfBook {
+            color: [
+                Vec3::new(0.62, 0.1, 0.08),
+                Vec3::new(0.9, 0.85, 0.7),
+                Vec3::new(0.1, 0.2, 0.5),
+            ][i % 3],
+            thickness: (i as f32 * 0.37) % 1.0,
+            height: (i as f32 * 0.61) % 1.0,
+        })
+        .collect();
     for (name, hour, weather, lamp_on, ceiling_on, pose, curl) in shots {
+        let cover_angle = if name.contains("closed") {
+            std::f32::consts::PI
+        } else if name.contains("opening") {
+            2.0
+        } else {
+            0.0
+        };
+        let closed = cover_angle > 0.0;
         let settings = EnvSettings {
             follow_clock: false,
             hour,
@@ -279,8 +331,26 @@ fn main() {
             camera: &camera,
             env: &params,
             room: &room,
-            geometry: geom,
-            left: PageSlot::Page(1),
+            geometry: if closed {
+                BookGeometry::new(DemoRasterizer::ASPECT, 40, 0.0)
+            } else {
+                geom
+            },
+            cover_angle,
+            cover_color: closed.then(|| Vec3::new(0.12, 0.22, 0.4)),
+            cover_art: Some(1),
+            wear: if name.starts_with("01") || closed {
+                0.8
+            } else {
+                0.0
+            },
+            ribbons: if closed { &[] } else { &ribbons },
+            shelf: &shelf,
+            left: if closed {
+                PageSlot::Endpaper
+            } else {
+                PageSlot::Page(1)
+            },
             right: if curl.is_some() {
                 PageSlot::Page(4)
             } else {

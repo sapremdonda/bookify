@@ -393,6 +393,12 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
 
     switch material {
         case 0u: {
+            if (obj.params.w > 0.5) {
+                // Cover art: the first page printed on the cover, as it is.
+                base = front_c.rgb * 0.97;
+                spec_k = 0.25;
+                break;
+            }
             var c = select(back_c.rgb * obj.params.z, front_c.rgb, is_front);
             c = mix(vec3<f32>(0.5), c, g.paper_tint.w) + (1.0 - g.paper_tint.w) * 0.25;
             base = c * g.paper_tint.rgb;
@@ -418,6 +424,17 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
             let p = w.xy * 900.0;
             let weave = 0.5 + 0.5 * sin(p.x) * sin(p.y);
             base = tint * (0.86 + 0.1 * weave + 0.12 * value_noise(w.xy * 18.0));
+            let wear = obj.params.w;
+            if (wear > 0.001) {
+                // Well-read books: rubbed, paler corners and edges, and a few scuffs.
+                let ext = g.book_extent.xy;
+                let edge = min(ext.x - abs(w.x), ext.y - abs(w.y));
+                let corner = length(max(abs(w.xy) - ext + vec2<f32>(0.06), vec2<f32>(0.0)));
+                let rub = (1.0 - smoothstep(0.0, 0.025, edge)) * 0.6 + smoothstep(0.0, 0.05, corner);
+                let scuff = smoothstep(0.62, 0.85, value_noise(w.xy * 23.0 + vec2<f32>(7.0)));
+                let pale = base * 0.55 + vec3<f32>(0.2, 0.18, 0.15);
+                base = mix(base, pale, clamp(wear * (rub * 0.8 + scuff * 0.35), 0.0, 0.85));
+            }
             spec_k = 0.1;
         }
         case 2u: {

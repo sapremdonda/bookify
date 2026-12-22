@@ -16,6 +16,7 @@ pub mod environment;
 pub mod geometry;
 pub mod page_turn;
 pub mod post;
+pub mod props;
 pub mod quality;
 pub mod renderer;
 pub mod room;
@@ -26,6 +27,7 @@ pub use environment::{EnvParams, EnvSettings, Environment, Weather};
 pub use geometry::{BookGeometry, CurlParams, Side, TurnDir};
 pub use page_turn::{ActiveTurn, PageTurner, TurnSettled};
 pub use post::{Compositor, GlassMode, GlassPanel};
+pub use props::{ray_box, shelf_boxes, Ribbon, RibbonPlace, ShelfBook};
 pub use quality::{GpuClass, QualityGovernor, QualityLevel, QualitySetting};
 pub use renderer::{
     BookRenderer, BookScene, MarkKind, PageMark, PageSlot, TurningSheet, MAX_MARKS,

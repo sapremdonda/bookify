@@ -67,6 +67,25 @@ pub struct WindowRect {
     pub y: f32,
 }
 
+const SHELF_Y0: f32 = -8.0;
+const SHELF_TOP: f32 = 8.2;
+const SHELVES: usize = 5;
+/// Shelf (counted from the bottom) where recent books stand, and how much of it.
+const RECENT_SHELF: usize = 3;
+const RECENT_SHELF_LEN: f32 = 2.7;
+
+/// Where recent books stand: spines face +x at `x_front`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShelfArea {
+    pub x_front: f32,
+    pub depth: f32,
+    pub y_start: f32,
+    pub y_end: f32,
+    /// Top of the shelf board.
+    pub z: f32,
+    pub pitch: f32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RoomLayout {
     pub desk_z: f32,
@@ -461,15 +480,29 @@ impl RoomLayout {
         fabric.with_tint(Vec3::ONE);
     }
 
+    /// The stretch of shelf kept free for the reader's recent books.
+    pub fn recent_shelf(&self) -> ShelfArea {
+        let f = self.floor_z;
+        let (y0, pitch) = (SHELF_Y0, (SHELF_TOP - 0.3) / SHELVES as f32);
+        ShelfArea {
+            x_front: self.x_min + 0.1 + 0.95,
+            depth: 0.9,
+            y_start: y0 + 0.16,
+            y_end: y0 + RECENT_SHELF_LEN,
+            z: f + 0.15 + RECENT_SHELF as f32 * pitch,
+            pitch,
+        }
+    }
+
     fn bookshelf(&self, wood: &mut Mesh, books: &mut Mesh) {
         let f = self.floor_z;
-        let (x0, x1, y0, y1) = (self.x_min, self.x_min + 1.3, -8.0, -3.2);
-        let top = f + 8.2;
+        let (x0, x1, y0, y1) = (self.x_min, self.x_min + 1.3, SHELF_Y0, -3.2);
+        let top = f + SHELF_TOP;
         wood.with_tint(Vec3::new(0.7, 0.52, 0.36));
         wood.cuboid(Vec3::new(x0, y0, f), Vec3::new(x1, y0 + 0.12, top));
         wood.cuboid(Vec3::new(x0, y1 - 0.12, f), Vec3::new(x1, y1, top));
         wood.cuboid(Vec3::new(x0, y0, f), Vec3::new(x0 + 0.08, y1, top));
-        let shelves = 5;
+        let shelves = SHELVES;
         let pitch = (top - f - 0.3) / shelves as f32;
         let mut seed = 17u32;
         let mut rnd = || {
@@ -488,7 +521,12 @@ impl RoomLayout {
                 break;
             }
             // Books along the shelf: random widths, heights, colours, a few leaning.
-            let mut y = y0 + 0.16;
+            // One shelf keeps room at its start for the reader's own recent books.
+            let mut y = if k == RECENT_SHELF {
+                y0 + RECENT_SHELF_LEN + 0.1
+            } else {
+                y0 + 0.16
+            };
             while y < y1 - 0.5 {
                 let w = 0.12 + rnd() * 0.16;
                 let h = pitch * (0.55 + rnd() * 0.3);

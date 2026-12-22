@@ -390,6 +390,21 @@ impl Library {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Change which characters a highlight covers (after merging or erasing part of it).
+    pub fn set_highlight_range(
+        &self,
+        highlight: i64,
+        start: u32,
+        end: u32,
+        text: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE highlights SET start = ?2, end = ?3, text = ?4 WHERE id = ?1",
+            params![highlight, start, end, text],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_highlight(&self, highlight: i64) -> Result<()> {
         self.conn
             .execute("DELETE FROM highlights WHERE id = ?1", [highlight])?;

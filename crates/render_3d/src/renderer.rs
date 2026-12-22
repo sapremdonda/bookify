@@ -10,8 +10,11 @@ use wgpu::util::DeviceExt;
 use crate::camera::Camera;
 use crate::environment::{v4, EnvParams};
 use crate::geometry::{
-    build_block_walls, build_cover, build_page_surface, build_turning_page, BookGeometry,
-    CurlParams, Footprint, Mesh, Side, Vertex,
+    build_block_walls, build_page_surface, build_turning_page, BookGeometry, CurlParams, Footprint,
+    Mesh, Side, Vertex,
+};
+use crate::props::{
+    build_back_cover, build_front_cover, build_ribbons, build_shelf, Ribbon, ShelfBook,
 };
 use crate::room::{RoomLayout, RoomMaterial};
 use crate::texture_cache::{TextureCache, PAGE_FORMAT};
@@ -53,6 +56,17 @@ pub struct BookScene<'a> {
     pub turning: Option<TurningSheet>,
     /// Marks to draw on each PDF page (highlights, search hits, selection, sticky notes).
     pub marks: &'a std::collections::HashMap<u32, Vec<PageMark>>,
+    /// Front cover: 0 lying open … π closed over the right-hand pages.
+    pub cover_angle: f32,
+    /// Cover cloth colour (else the environment's default).
+    pub cover_color: Option<Vec3>,
+    /// Page printed on the front cover (the book's first page).
+    pub cover_art: Option<u32>,
+    /// 0 new … 1 well-read: scuffed cover corners, yellowed page edges.
+    pub wear: f32,
+    pub ribbons: &'a [Ribbon],
+    /// Recent books on the shelf.
+    pub shelf: &'a [ShelfBook],
 }
 
 #[repr(C)]
@@ -270,12 +284,27 @@ pub struct BookRenderer {
     obj_left: DrawObject,
     obj_right: DrawObject,
     obj_turning: DrawObject,
+    obj_front: DrawObject,
+    obj_art: DrawObject,
+    obj_ribbons: DrawObject,
+    obj_shelf: DrawObject,
 
     mesh_cover: DynamicMesh,
     mesh_walls: DynamicMesh,
     mesh_left: DynamicMesh,
     mesh_right: DynamicMesh,
     mesh_turning: DynamicMesh,
+    mesh_front: DynamicMesh,
+    mesh_art: DynamicMesh,
+    mesh_endpaper: DynamicMesh,
+    /// An empty mesh, for props that are hidden this frame.
+    mesh_art_none: DynamicMesh,
+    mesh_ribbons: DynamicMesh,
+    mesh_shelf: DynamicMesh,
+    /// What the dynamic prop meshes were last built from.
+    front_key: Option<(BookGeometry, u32)>,
+    ribbons_key: Option<(BookGeometry, Vec<Ribbon>)>,
+    shelf_key: Option<(RoomLayout, Vec<ShelfBook>)>,
     turning_visible: bool,
     /// Room surfaces, one draw per material (built once).
     room: Vec<(RoomMaterial, DrawObject, DynamicMesh)>,
@@ -500,11 +529,24 @@ impl BookRenderer {
             obj_left: obj("left page"),
             obj_right: obj("right page"),
             obj_turning: obj("turning page"),
+            obj_front: obj("front cover"),
+            obj_art: obj("cover art"),
+            obj_ribbons: obj("ribbons"),
+            obj_shelf: obj("shelf books"),
             mesh_cover: mesh("cover"),
             mesh_walls: mesh("walls"),
             mesh_left: mesh("left page"),
             mesh_right: mesh("right page"),
             mesh_turning: mesh("turning page"),
+            mesh_front: mesh("front cover"),
+            mesh_art: mesh("cover art"),
+            mesh_endpaper: mesh("endpaper"),
+            mesh_art_none: mesh("nothing"),
+            mesh_ribbons: mesh("ribbons"),
+            mesh_shelf: mesh("shelf books"),
+            front_key: None,
+            ribbons_key: None,
+            shelf_key: None,
             turning_visible: false,
             room: RoomMaterial::ALL
                 .iter()
@@ -612,7 +654,7 @@ impl BookRenderer {
             return;
         }
         let m = &mut self.scratch;
-        build_cover(geom, m);
+        build_back_cover(geom, m);
         self.mesh_cover.upload(device, queue, m);
         build_block_walls(geom, m);
         self.mesh_walls.upload(device, queue, m);
@@ -698,6 +740,7 @@ impl BookRenderer {
         });
         self.turning_visible = footprint.is_some();
         self.write_globals(queue, scene, footprint);
+        self.update_props(device, queue, scene);
 
         let e = scene.env;
         let paper = Vec4::new(MAT_PAPER, 1.0, 0.97, 0.0);
@@ -709,13 +752,22 @@ impl BookRenderer {
             };
             obj.set(queue, color, Vec4::new(mat.id(), 0.0, 1.0, 0.0));
         }
-        self.obj_cover
-            .set(queue, e.cover_color, Vec4::new(MAT_COVER, 0.0, 1.0, 0.0));
-        self.obj_edges.set(
-            queue,
-            glam::Vec3::new(0.93, 0.9, 0.83),
-            Vec4::new(MAT_EDGES, 0.0, 1.0, 0.0),
-        );
+        let wear = scene.wear.clamp(0.0, 1.0);
+        let cover_color = scene.cover_color.unwrap_or(e.cover_color);
+        let cover_params = Vec4::new(MAT_COVER, 0.0, 1.0, wear);
+        self.obj_cover.set(queue, cover_color, cover_params);
+        self.obj_front.set(queue, cover_color, cover_params);
+        // Art: paper material, drawn as printed (no paper tint, ink mode or marks).
+        self.obj_art
+            .set(queue, Vec3::ONE, Vec4::new(MAT_PAPER, 0.0, 1.0, 1.0));
+        self.obj_ribbons
+            .set(queue, Vec3::ONE, Vec4::new(MAT_COVER, 0.0, 1.0, 0.0));
+        self.obj_shelf
+            .set(queue, Vec3::ONE, Vec4::new(MAT_COVER, 0.0, 1.0, 0.0));
+        // Page edges yellow a little with use.
+        let edges = Vec3::new(0.93, 0.9, 0.83).lerp(Vec3::new(0.84, 0.76, 0.6), wear * 0.8);
+        self.obj_edges
+            .set(queue, edges, Vec4::new(MAT_EDGES, 0.0, 1.0, 0.0));
         let marks_for = |slot: PageSlot| -> &[PageMark] {
             match slot {
                 PageSlot::Page(p) => scene.marks.get(&p).map_or(&[][..], |v| v.as_slice()),
@@ -739,6 +791,7 @@ impl BookRenderer {
 
         // Touch every texture we are about to bind so the LRU keeps them resident.
         let slots = [
+            scene.cover_art.map(PageSlot::Page),
             Some(scene.left),
             Some(scene.right),
             scene.turning.map(|t| t.front),
@@ -845,10 +898,37 @@ impl BookRenderer {
                 tex(scene.right),
             ),
         ];
+        let lifted = scene.cover_angle > 0.001;
         for (obj, mesh, front, back) in draws {
+            // While the cover is lifted its endpaper travels with it (drawn below).
+            if lifted && std::ptr::eq(obj, &self.obj_left) {
+                continue;
+            }
             pass.set_bind_group(1, &obj.bind_group, &[]);
             pass.set_bind_group(2, front, &[]);
             pass.set_bind_group(3, back, &[]);
+            mesh.draw(&mut pass);
+        }
+        let art = scene
+            .cover_art
+            .and_then(|p| self.textures_peek(p))
+            .unwrap_or(&self.blank_bg);
+        let endpaper_mesh = if lifted {
+            &self.mesh_endpaper
+        } else {
+            &self.mesh_art_none
+        };
+        let props: [(&DrawObject, &DynamicMesh, &wgpu::BindGroup); 5] = [
+            (&self.obj_front, &self.mesh_front, &self.blank_bg),
+            (&self.obj_art, endpaper_mesh, &self.endpaper_bg),
+            (&self.obj_art, &self.mesh_art, art),
+            (&self.obj_ribbons, &self.mesh_ribbons, &self.blank_bg),
+            (&self.obj_shelf, &self.mesh_shelf, &self.blank_bg),
+        ];
+        for (obj, mesh, tex) in props {
+            pass.set_bind_group(1, &obj.bind_group, &[]);
+            pass.set_bind_group(2, tex, &[]);
+            pass.set_bind_group(3, tex, &[]);
             mesh.draw(&mut pass);
         }
         if let (true, Some(t)) = (self.turning_visible, scene.turning) {
@@ -856,6 +936,53 @@ impl BookRenderer {
             pass.set_bind_group(2, tex(t.front), &[]);
             pass.set_bind_group(3, tex(t.back), &[]);
             self.mesh_turning.draw(&mut pass);
+        }
+    }
+
+    /// Rebuild the cover, ribbon and shelf meshes when what they show changes.
+    fn update_props(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &BookScene<'_>) {
+        // Quantise the angle so a resting cover is built once.
+        let angle_q = (scene.cover_angle.clamp(0.0, std::f32::consts::PI) * 2000.0).round() as u32;
+        let key = (scene.geometry, angle_q);
+        if self.front_key != Some(key) {
+            let (mut art, mut endpaper) = (Mesh::default(), Mesh::default());
+            build_front_cover(
+                &scene.geometry,
+                angle_q as f32 / 2000.0,
+                &mut self.scratch,
+                &mut art,
+                &mut endpaper,
+            );
+            self.mesh_front.upload(device, queue, &self.scratch);
+            self.mesh_endpaper.upload(device, queue, &endpaper);
+            if scene.cover_art.is_none() {
+                art.clear();
+            }
+            self.mesh_art.upload(device, queue, &art);
+            self.front_key = Some(key);
+        }
+        if self
+            .ribbons_key
+            .as_ref()
+            .is_none_or(|(g, r)| *g != scene.geometry || r != scene.ribbons)
+        {
+            build_ribbons(
+                &scene.geometry,
+                scene.room.desk_z,
+                scene.ribbons,
+                &mut self.scratch,
+            );
+            self.mesh_ribbons.upload(device, queue, &self.scratch);
+            self.ribbons_key = Some((scene.geometry, scene.ribbons.to_vec()));
+        }
+        if self
+            .shelf_key
+            .as_ref()
+            .is_none_or(|(r, b)| r != scene.room || b != scene.shelf)
+        {
+            build_shelf(scene.room, scene.shelf, &mut self.scratch);
+            self.mesh_shelf.upload(device, queue, &self.scratch);
+            self.shelf_key = Some((*scene.room, scene.shelf.to_vec()));
         }
     }
 

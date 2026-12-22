@@ -80,6 +80,35 @@ impl Reader {
             .map(|n| (n.page, n.body))
             .collect();
         self.highlights = library.highlights(self.book_id)?;
+        // Merge same-colour highlights stacked on top of each other by older versions.
+        let groups = crate::annotations::overlapping_groups(&self.highlights);
+        if !groups.is_empty() {
+            for (keep, start, end, drop) in &groups {
+                let page = self
+                    .highlights
+                    .iter()
+                    .find(|h| h.id == *keep)
+                    .map(|h| h.page);
+                let text = page
+                    .and_then(|p| self.text.get(&p))
+                    .map(|t| t.text_range(*start as usize, *end as usize));
+                let old = self
+                    .highlights
+                    .iter()
+                    .find(|h| h.id == *keep)
+                    .map(|h| h.text.clone());
+                library.set_highlight_range(
+                    *keep,
+                    *start,
+                    *end,
+                    &text.or(old).unwrap_or_default(),
+                )?;
+                for id in drop {
+                    library.delete_highlight(*id)?;
+                }
+            }
+            self.highlights = library.highlights(self.book_id)?;
+        }
         self.highlight_items = self
             .highlights
             .iter()

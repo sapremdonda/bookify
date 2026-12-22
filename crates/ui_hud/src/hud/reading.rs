@@ -12,6 +12,9 @@ pub const HIGHLIGHT_COLORS: [([f32; 3], &str); 4] = [
     ([1.0, 0.7, 0.82], "Pink"),
 ];
 
+/// `pen_color` value meaning the eraser.
+pub const ERASER: u8 = u8::MAX;
+
 pub fn pen_color32(i: u8) -> Color32 {
     let [r, g, b] = HIGHLIGHT_COLORS[i as usize % HIGHLIGHT_COLORS.len()].0;
     Color32::from_rgb((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8)
@@ -95,6 +98,15 @@ impl Hud {
                 {
                     actions.push(HudAction::SetPenColor(i));
                 }
+            }
+            if ui
+                .selectable_label(reading.pen_color == ERASER, "Eraser")
+                .on_hover_text(
+                    "Drag over highlighted text to erase it, or click a highlight to remove it",
+                )
+                .clicked()
+            {
+                actions.push(HudAction::SetPenColor(ERASER));
             }
         }
     }
@@ -245,7 +257,7 @@ impl Hud {
         ui.separator();
         if reading.highlights.is_empty() {
             ui.weak(
-                "No highlights yet. Turn on 🖊 Highlight (Ctrl+H) or hold Shift, then drag over text on the page.",
+                "No highlights yet. Turn on 🖊 Highlight (Ctrl+H) or hold Shift, then drag over text on the page. The Eraser pen next to the colours removes them again.",
             );
             return;
         }
