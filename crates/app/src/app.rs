@@ -1601,7 +1601,9 @@ impl App {
             .is_some_and(|v| v.repaint_delay.is_zero());
 
         // ---- Draw
-        if let Frame::Ready(frame) = g.gpu.acquire() {
+        let acquired = g.gpu.acquire();
+        let skipped = matches!(acquired, Frame::Skip);
+        if let Frame::Ready(frame) = acquired {
             // UI draws to the swap-chain's own format; the book through an sRGB view.
             let view = frame
                 .texture
@@ -1757,6 +1759,12 @@ impl App {
 
         let animating = self.is_animating() || lighting_busy || egui_wants_repaint;
         self.animating_last_frame = animating;
+        if skipped {
+            // Minimised, covered, or the screen buffer was just rebuilt (e.g. after
+            // switching back to the app): try again shortly rather than wait for input.
+            self.next_frame_at = Some(now + Duration::from_millis(150));
+            return;
+        }
         if animating {
             if let Some(g) = &self.gfx {
                 match g.governor.level().frame_interval() {

@@ -334,7 +334,7 @@ The schema is versioned with `PRAGMA user_version` (append to `MIGRATIONS` in `l
 ## Development
 
 ```bash
-cargo test --workspace                 # 112 unit tests: spreads, SQLite, study, cache, mips, engine, EPUB/CBZ, typesetter, text, curl, turn FSM, camera, room, environment, sound, HUD, updater
+cargo test --workspace                 # 113 unit tests: spreads, SQLite, study, cache, mips, engine, EPUB/CBZ, typesetter, text, curl, turn FSM, camera, room, environment, sound, HUD, updater
 cargo clippy --workspace --all-targets
 
 # PDF pipeline without a GPU: prints metadata + outline, writes page.ppm

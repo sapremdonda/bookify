@@ -328,6 +328,33 @@ pub struct Hud {
     /// Where panels start: just below the top bar (it wraps onto more rows in narrow
     /// windows or at large UI sizes).
     top_bar_bottom: f32,
+    /// Top of the bottom navigator (last frame), if it is shown.
+    bottom_bar_top: Option<f32>,
+    /// The space panels may use this frame: between the bars, inside the window.
+    free: Option<egui::Rect>,
+    /// Which panels were open last frame (to tell which one was just opened).
+    prev_open: [bool; 9],
+}
+
+/// A panel's contents: scrolls when taller than `max_h`, and when it does it uses the
+/// whole height rather than a small box.
+pub(crate) fn scroll_body<R>(ui: &mut Ui, max_h: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    egui::ScrollArea::vertical()
+        .max_height(max_h)
+        .min_scrolled_height(max_h)
+        .show(ui, add)
+        .inner
+}
+
+/// Below this free width (points) the centre panels can't sit between the side ones.
+const NARROW_WIDTH: f32 = 1200.0;
+
+/// Where a panel lives. Panels in the same place replace each other rather than stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    Left,
+    Center,
+    Right,
 }
 
 /// How panels are drawn this frame (set once at the start of [`Hud::ui`]).
@@ -463,10 +490,22 @@ impl Hud {
         }
 
         if let Some(msg) = model.status {
+            // Just above the bottom bar, in front of everything and solid, so it never
+            // hides under (or shows through) a panel.
+            let screen = ctx.content_rect();
+            let above = self
+                .bottom_bar_top
+                .map_or(16.0, |t| screen.bottom() - t + 10.0);
+            let fill = if model.night {
+                Color32::from_rgba_unmultiplied(24, 22, 20, 240)
+            } else {
+                Color32::from_rgba_unmultiplied(250, 246, 238, 245)
+            };
             egui::Area::new(egui::Id::unique("hud_status"))
-                .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 56.0))
+                .order(egui::Order::Foreground)
+                .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -above))
                 .show(&ctx, |ui| {
-                    overlay_frame(model.night).show(ui, |ui| {
+                    overlay_frame(model.night).fill(fill).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(msg);
                             if ui.small_button("❌").clicked() {
@@ -500,6 +539,21 @@ impl Hud {
         }
 
         self.top_bar(&ctx, model, &mut actions);
+        if model.book.is_none() {
+            self.bottom_bar_top = None;
+        }
+        let screen = ctx.content_rect();
+        let bottom = self
+            .bottom_bar_top
+            .map_or(screen.bottom() - 10.0, |t| t - 8.0);
+        self.free = Some(egui::Rect::from_min_max(
+            egui::pos2(screen.left() + 10.0, self.top_bar_bottom),
+            egui::pos2(
+                screen.right() - 10.0,
+                bottom.max(self.top_bar_bottom + 120.0),
+            ),
+        ));
+        self.one_panel_per_slot();
         // With no book the shelf opens at start and when a book is closed, but the reader
         // may close it to look at the room.
         if let Some(book) = model.book {
@@ -545,6 +599,103 @@ impl Hud {
             ids.into_iter().filter_map(|l| m.area_rect(l.id)).collect()
         });
         actions
+    }
+
+    /// Panel flags with their slot, in a fixed order.
+    fn panel_flags(&mut self) -> [(&mut bool, Slot); 9] {
+        [
+            (&mut self.room_open, Slot::Left),
+            (&mut self.search_open, Slot::Left),
+            (&mut self.help_open, Slot::Center),
+            (&mut self.sidebar_open, Slot::Right),
+            (&mut self.settings_open, Slot::Right),
+            (&mut self.shelf_open, Slot::Center),
+            (&mut self.focus_open, Slot::Center),
+            (&mut self.stats_open, Slot::Center),
+            (&mut self.cards_open, Slot::Center),
+        ]
+    }
+
+    /// A panel that was just opened closes the others in its place. In narrow windows
+    /// the centre and the sides don't fit side by side either, so they take turns.
+    fn one_panel_per_slot(&mut self) {
+        let prev = self.prev_open;
+        let narrow = self.free.is_some_and(|f| f.width() < NARROW_WIDTH);
+        let clash =
+            |a: Slot, b: Slot| a == b || (narrow && (a == Slot::Center) != (b == Slot::Center));
+        let mut flags = self.panel_flags();
+        let newly: Vec<(usize, Slot)> = flags
+            .iter()
+            .enumerate()
+            .filter(|(i, (f, _))| **f && !prev[*i])
+            .map(|(i, (_, s))| (i, *s))
+            .collect();
+        // The most recently opened panel wins (the last one in order if several).
+        for (i, slot) in &newly {
+            for (j, (f, s)) in flags.iter_mut().enumerate() {
+                if j != *i && clash(*s, *slot) && !newly.iter().any(|(k, _)| *k == j && k > i) {
+                    **f = false;
+                }
+            }
+        }
+        // Clashing panels still open together (e.g. the window was made narrower): keep
+        // the first.
+        let mut kept: Vec<Slot> = Vec::new();
+        for (f, s) in flags.iter_mut() {
+            if **f {
+                if kept.iter().any(|k| clash(*k, *s)) {
+                    **f = false;
+                } else {
+                    kept.push(*s);
+                }
+            }
+        }
+        let now: Vec<bool> = flags.iter().map(|(f, _)| **f).collect();
+        self.prev_open.copy_from_slice(&now);
+    }
+
+    /// Height a panel's contents may use before they scroll.
+    fn body_height(&self) -> f32 {
+        self.free.map_or(500.0, |f| (f.height() - 52.0).max(120.0))
+    }
+
+    /// Position and size a panel inside the free space between the bars.
+    fn place<'o>(
+        &self,
+        ctx: &egui::Context,
+        w: egui::Window<'o>,
+        slot: Slot,
+        scroll: bool,
+    ) -> egui::Window<'o> {
+        let screen = ctx.content_rect();
+        let free = self.free.unwrap_or(screen.shrink(10.0));
+        let (align, offset, width) = match slot {
+            Slot::Left => (
+                Align2::LEFT_TOP,
+                Vec2::new(free.left() - screen.left(), free.top() - screen.top()),
+                free.width() * 0.29,
+            ),
+            Slot::Right => (
+                Align2::RIGHT_TOP,
+                Vec2::new(free.right() - screen.right(), free.top() - screen.top()),
+                free.width() * 0.29,
+            ),
+            Slot::Center => (
+                Align2::CENTER_TOP,
+                Vec2::new(
+                    free.center().x - screen.center().x,
+                    free.top() - screen.top(),
+                ),
+                free.width() * 0.38,
+            ),
+        };
+        // Title bar and frame margins come on top of the content height.
+        let title = 44.0;
+        w.anchor(align, offset)
+            .constrain_to(free)
+            .max_width(width.max(180.0))
+            .max_height((free.height() - title).max(120.0))
+            .vscroll(scroll)
     }
 
     fn top_bar(&mut self, ctx: &egui::Context, model: &HudModel<'_>, actions: &mut Vec<HudAction>) {
@@ -656,7 +807,7 @@ impl Hud {
         book: &BookView<'_>,
         actions: &mut Vec<HudAction>,
     ) {
-        egui::Area::new(egui::Id::unique("hud_bottom_bar"))
+        let shown = egui::Area::new(egui::Id::unique("hud_bottom_bar"))
             .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -12.0))
             .show(ctx, |ui| {
                 overlay_frame(night).show(ui, |ui| {
@@ -725,6 +876,8 @@ impl Hud {
                     });
                 });
             });
+        let layer = shown.response.layer_id;
+        self.bottom_bar_top = ctx.memory(|m| m.area_rect(layer.id)).map(|r| r.top());
     }
 
     fn sidebar(
@@ -735,8 +888,7 @@ impl Hud {
         actions: &mut Vec<HudAction>,
     ) {
         let mut open = self.sidebar_open;
-        egui::Window::new("Reading tools")
-            .anchor(Align2::RIGHT_TOP, Vec2::new(-10.0, self.top_bar_bottom))
+        self.place(ctx, egui::Window::new("Reading tools"), Slot::Right, false)
             .default_width(300.0)
             .default_size(Vec2::new(300.0, 460.0))
             .resizable(true)
@@ -905,15 +1057,21 @@ impl Hud {
     }
 
     fn shelf(&mut self, ctx: &egui::Context, model: &HudModel<'_>, actions: &mut Vec<HudAction>) {
+        let body_h = self.body_height();
         let mut open = self.shelf_open;
-        egui::Window::new("📚 Recent books")
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .default_width(420.0)
-            .collapsible(false)
-            .resizable(false)
-            .frame(overlay_frame(model.night))
-            .open(&mut open)
-            .show(ctx, |ui| {
+        self.place(
+            ctx,
+            egui::Window::new("📚 Recent books"),
+            Slot::Center,
+            false,
+        )
+        .default_width(420.0)
+        .collapsible(false)
+        .resizable(false)
+        .frame(overlay_frame(model.night))
+        .open(&mut open)
+        .show(ctx, |ui| {
+            scroll_body(ui, body_h, |ui| {
                 if ui.button("📂 Open a book from disk…").clicked() {
                     actions.push(HudAction::OpenFileDialog);
                 }
@@ -963,6 +1121,7 @@ impl Hud {
                     }
                 }
             });
+        });
         self.shelf_open = open;
         // Picking a book closes the shelf.
         if actions
@@ -974,49 +1133,52 @@ impl Hud {
     }
 
     fn help(&mut self, ctx: &egui::Context, model: &HudModel<'_>, actions: &mut Vec<HudAction>) {
+        let body_h = self.body_height();
+        let window = self.place(ctx, egui::Window::new("Controls"), Slot::Center, true);
         let token_input = &mut self.token_input;
-        egui::Window::new("Controls")
-            .anchor(Align2::LEFT_BOTTOM, Vec2::new(10.0, -70.0))
+        window
             .collapsible(false)
             .resizable(false)
             .frame(overlay_frame(model.night))
             .open(&mut self.help_open)
             .show(ctx, |ui| {
-                egui::Grid::new("keys")
-                    .num_columns(2)
-                    .spacing([16.0, 4.0])
-                    .show(ui, |ui| {
-                        for (k, v) in [
-                            ("Drag a page", "turn it by hand (flick to throw)"),
-                            ("Click page / wheel", "flip forward / back"),
-                            ("Arrow keys, PgUp, PgDn, Space", "flip"),
-                            ("Home / End", "first / last page"),
-                            ("Ctrl + wheel, + / −", "zoom at cursor"),
-                            ("Right drag", "orbit the desk / turn your head"),
-                            ("Middle drag", "pan"),
-                            ("0", "back to the book"),
-                            ("V", "look around the room"),
-                            ("B", "bookmark"),
-                            ("L / C", "desk lamp / ceiling light"),
-                            ("W", "change the weather"),
-                            ("M", "mute / unmute sound"),
-                            ("Ctrl + ,", "settings"),
-                            ("Tab / Shift+Tab", "move between controls"),
-                            ("H", "hide / show HUD"),
-                            ("Ctrl+O", "open a book"),
-                            ("F11", "fullscreen"),
-                        ] {
-                            ui.label(RichText::new(k).monospace());
-                            ui.label(v);
-                            ui.end_row();
-                        }
-                    });
-                ui.separator();
-                Self::updates_section(ui, &model.update, token_input, actions);
-                if !model.diagnostics.is_empty() {
+                scroll_body(ui, body_h, |ui| {
+                    egui::Grid::new("keys")
+                        .num_columns(2)
+                        .spacing([16.0, 4.0])
+                        .show(ui, |ui| {
+                            for (k, v) in [
+                                ("Drag a page", "turn it by hand (flick to throw)"),
+                                ("Click page / wheel", "flip forward / back"),
+                                ("Arrow keys, PgUp, PgDn, Space", "flip"),
+                                ("Home / End", "first / last page"),
+                                ("Ctrl + wheel, + / −", "zoom at cursor"),
+                                ("Right drag", "orbit the desk / turn your head"),
+                                ("Middle drag", "pan"),
+                                ("0", "back to the book"),
+                                ("V", "look around the room"),
+                                ("B", "bookmark"),
+                                ("L / C", "desk lamp / ceiling light"),
+                                ("W", "change the weather"),
+                                ("M", "mute / unmute sound"),
+                                ("Ctrl + ,", "settings"),
+                                ("Tab / Shift+Tab", "move between controls"),
+                                ("H", "hide / show HUD"),
+                                ("Ctrl+O", "open a book"),
+                                ("F11", "fullscreen"),
+                            ] {
+                                ui.label(RichText::new(k).monospace());
+                                ui.label(v);
+                                ui.end_row();
+                            }
+                        });
                     ui.separator();
-                    ui.weak(model.diagnostics);
-                }
+                    Self::updates_section(ui, &model.update, token_input, actions);
+                    if !model.diagnostics.is_empty() {
+                        ui.separator();
+                        ui.weak(model.diagnostics);
+                    }
+                });
             });
     }
 }
@@ -1074,16 +1236,22 @@ impl Hud {
         model: &HudModel<'_>,
         actions: &mut Vec<HudAction>,
     ) {
+        let body_h = self.body_height();
         let st = model.settings;
         let mut open = self.settings_open;
-        egui::Window::new("⚙ Settings")
-            .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-10.0, -70.0))
+        self.place(
+                ctx,
+                egui::Window::new("⚙ Settings"),
+                Slot::Right,
+                false,
+            )
             .default_width(320.0)
             .collapsible(false)
             .resizable(false)
             .frame(overlay_frame(model.night))
             .open(&mut open)
             .show(ctx, |ui| {
+                scroll_body(ui, body_h, |ui| {
                 ui.label(RichText::new("Graphics").strong());
                 let mut q = st.quality;
                 ui.horizontal_wrapped(|ui| {
@@ -1131,6 +1299,7 @@ impl Hud {
                 }
                 ui.weak("Keyboard: Tab / Shift+Tab move between controls, Space or Enter activates, Esc closes panels. Ctrl+, opens these settings.");
             });
+            });
         self.settings_open = open;
     }
 
@@ -1140,19 +1309,22 @@ impl Hud {
         model: &HudModel<'_>,
         actions: &mut Vec<HudAction>,
     ) {
+        let body_h = self.body_height();
         let mut open = self.room_open;
         let mut r = model.room;
-        egui::Window::new("🏠 Room")
-            .anchor(Align2::LEFT_TOP, Vec2::new(10.0, self.top_bar_bottom))
+        self.place(
+                ctx,
+                egui::Window::new("🏠 Room"),
+                Slot::Left,
+                false,
+            )
             .default_width(280.0)
             .collapsible(false)
             .resizable(false)
             .frame(overlay_frame(model.night))
             .open(&mut open)
             .show(ctx, |ui| {
-                // Scroll rather than grow past the bottom of the window.
-                let max_h = (ctx.content_rect().height() - self.top_bar_bottom - 60.0).max(200.0);
-                egui::ScrollArea::vertical().max_height(max_h).min_scrolled_height(max_h.min(560.0)).show(ui, |ui| {
+                scroll_body(ui, body_h, |ui| {
                 ui.label(RichText::new("Where you read").strong());
                 ui.horizontal_wrapped(|ui| {
                     for (i, name) in ROOM_THEMES.iter().enumerate() {
@@ -1299,7 +1471,7 @@ impl Hud {
                 if ui.button(look).clicked() {
                     actions.push(HudAction::ToggleLookAround);
                 }
-                });
+            });
             });
         self.room_open = open;
         if r != model.room {
@@ -1452,10 +1624,8 @@ mod tests {
     #[test]
     fn renders_with_a_book_and_all_panels() {
         let mut hud = Hud::new();
+        // One panel in each place (panels in the same place replace each other).
         hud.sidebar_open = true;
-        hud.help_open = true;
-        hud.room_open = true;
-        hud.settings_open = true;
         let toc = [TocItem {
             title: "Intro".into(),
             page: Some(0),
@@ -1502,9 +1672,8 @@ mod tests {
                 pen_color: 2,
             },
         };
+        hud.shelf_open = false;
         hud.open_search();
-        hud.focus_open = true;
-        hud.stats_open = true;
         hud.cards_open = true;
         hud.card_revealed = true;
         let week: Vec<(String, i64, i64)> =
@@ -1670,8 +1839,10 @@ mod tests {
                 })
                 .drop_without_applying_deltas();
             };
-            frame(&mut hud, vec![]);
-            frame(&mut hud, vec![]);
+            // Windows settle after a few frames (egui measures them first).
+            for _ in 0..4 {
+                frame(&mut hud, vec![]);
+            }
             // The window is the tallest panel on screen (the bars are short).
             let rect = ctx
                 .memory(|m| {
@@ -1705,7 +1876,100 @@ mod tests {
                     }
                 }
             }
-            assert!(closed, "{title}: clicking ✕ did not close it");
+            assert!(
+                closed,
+                "{title}: clicking ✕ did not close it (window {rect:?})"
+            );
+        }
+    }
+
+    /// No panel may overlap another panel or the bars, or leave the window, whatever
+    /// combination is open and however small the window (down to a 1366×768 laptop at
+    /// 150 % scaling).
+    #[test]
+    fn panels_never_overlap() {
+        type Flag = fn(&mut Hud) -> &mut bool;
+        let left: [(&str, Flag); 2] = [
+            ("room", |h| &mut h.room_open),
+            ("search", |h| &mut h.search_open),
+        ];
+        let right: [(&str, Flag); 2] = [
+            ("sidebar", |h| &mut h.sidebar_open),
+            ("settings", |h| &mut h.settings_open),
+        ];
+        let center: [(&str, Flag); 5] = [
+            ("help", |h| &mut h.help_open),
+            ("shelf", |h| &mut h.shelf_open),
+            ("focus", |h| &mut h.focus_open),
+            ("stats", |h| &mut h.stats_open),
+            ("cards", |h| &mut h.cards_open),
+        ];
+        let week: Vec<(String, i64, i64)> = (0..7).map(|i| ("Mon".into(), i * 300, i)).collect();
+        let recent: Vec<RecentEntry> = (0..12)
+            .map(|i| RecentEntry {
+                path: format!("/b{i}.pdf").into(),
+                title: format!("A book with a fairly long title {i}"),
+                page_count: 300,
+                current_page: 12,
+                missing: false,
+            })
+            .collect();
+        for (w, h) in [
+            (1920.0, 1080.0),
+            (1280.0, 800.0),
+            (1024.0, 640.0),
+            (910.0, 512.0),
+        ] {
+            for (ln, lf) in left {
+                for (rn, rf) in right {
+                    for (cn, cf) in center {
+                        let mut hud = Hud::new();
+                        hud.shelf_open = false;
+                        *lf(&mut hud) = true;
+                        *rf(&mut hud) = true;
+                        *cf(&mut hud) = true;
+                        let mut model = model_with(Some(test_book()));
+                        model.recent = &recent;
+                        model.glass_active = true;
+                        model.status = Some("Click the cover (or press →) to open the book.");
+                        model.study.stats.week = &week;
+                        let ctx = egui::Context::default();
+                        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+                        for _ in 0..4 {
+                            let input = egui::RawInput {
+                                screen_rect: Some(screen),
+                                ..Default::default()
+                            };
+                            ctx.run_ui(input, |ui| {
+                                hud.ui(ui, &model);
+                            })
+                            .drop_without_applying_deltas();
+                        }
+                        let case = format!("{w}x{h} {ln}+{rn}+{cn}");
+                        let rects = hud.panel_rects.clone();
+                        // Bars plus at least one panel (narrow windows show fewer at once).
+                        assert!(rects.len() >= 3, "{case}: panels shown: {}", rects.len());
+                        if w >= 1280.0 {
+                            assert_eq!(rects.len(), 5, "{case}: all three panels fit");
+                        }
+                        for r in &rects {
+                            assert!(
+                                screen.expand(0.5).contains_rect(*r),
+                                "{case}: {r:?} leaves the window"
+                            );
+                        }
+                        for (i, a) in rects.iter().enumerate() {
+                            for b in &rects[i + 1..] {
+                                let o = a.intersect(*b);
+                                assert!(
+                                    !o.is_positive() || o.area() < 1.0,
+                                    "{case}: {a:?} overlaps {b:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

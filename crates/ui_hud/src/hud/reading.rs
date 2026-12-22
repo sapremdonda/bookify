@@ -1,8 +1,8 @@
 //! Reading tools: search, highlighter, the Highlights tab and export.
 
-use egui::{Align2, Color32, Key, RichText, Ui, Vec2};
+use egui::{Color32, Key, RichText, Ui, Vec2};
 
-use super::{overlay_frame, BookView, Hud, HudAction};
+use super::{overlay_frame, BookView, Hud, HudAction, Slot};
 
 /// Highlighter pens: colour (linear-ish RGB 0..1, as drawn on the page) and name.
 pub const HIGHLIGHT_COLORS: [([f32; 3], &str); 4] = [
@@ -119,8 +119,7 @@ impl Hud {
         actions: &mut Vec<HudAction>,
     ) {
         let mut open = self.search_open;
-        egui::Window::new("Search")
-            .anchor(Align2::LEFT_TOP, Vec2::new(10.0, self.top_bar_bottom))
+        self.place(ctx, egui::Window::new("Search"), Slot::Left, false)
             .default_width(320.0)
             .default_height(360.0)
             .resizable(true)

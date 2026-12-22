@@ -14,6 +14,10 @@ pub struct Gpu {
     pub scene_format: wgpu::TextureFormat,
     pub msaa_samples: u32,
     pub adapter_info: wgpu::AdapterInfo,
+    /// The surface must be reconfigured before the next frame. Never reconfigure while a
+    /// frame from `get_current_texture` is still alive: wgpu treats that as a fatal error
+    /// (it happened when the window came back from the background as "suboptimal").
+    reconfigure: bool,
 }
 
 pub enum Frame {
@@ -105,6 +109,7 @@ impl Gpu {
             scene_format,
             msaa_samples,
             adapter_info,
+            reconfigure: false,
         })
     }
 
@@ -114,7 +119,8 @@ impl Gpu {
         }
         self.config.width = width;
         self.config.height = height;
-        self.surface.configure(&self.device, &self.config);
+        // Applied at the start of the next frame, when no surface texture is held.
+        self.reconfigure = true;
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -124,20 +130,27 @@ impl Gpu {
     /// TODO: handle device loss (driver update / TDR on Windows) by recreating the
     /// device and re-uploading visible pages; today a lost surface is just reconfigured.
     pub fn acquire(&mut self) -> Frame {
+        if std::mem::take(&mut self.reconfigure) {
+            self.surface.configure(&self.device, &self.config);
+        }
         match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) => Frame::Ready(t),
             wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
-                // Use this frame, reconfigure for the next one.
-                self.surface.configure(&self.device, &self.config);
+                // Use this frame; reconfigure before the next one (not now: `t` is alive).
+                self.reconfigure = true;
                 Frame::Ready(t)
             }
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.config);
+            wgpu::CurrentSurfaceTexture::Outdated
+            | wgpu::CurrentSurfaceTexture::Lost
+            | wgpu::CurrentSurfaceTexture::Validation => {
+                // No texture is held here, but reconfigure on the next attempt all the
+                // same, so there is exactly one place that does it.
+                self.reconfigure = true;
                 Frame::Skip
             }
-            wgpu::CurrentSurfaceTexture::Timeout
-            | wgpu::CurrentSurfaceTexture::Occluded
-            | wgpu::CurrentSurfaceTexture::Validation => Frame::Skip,
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                Frame::Skip
+            }
         }
     }
 }

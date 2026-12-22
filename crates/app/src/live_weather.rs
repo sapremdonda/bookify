@@ -64,6 +64,8 @@ fn agent() -> ureq::Agent {
         .https_only(true)
         .user_agent("Bookify")
         .timeout_global(Some(Duration::from_secs(20)))
+        // Report HTTP errors ourselves, in plain words.
+        .http_status_as_error(false)
         .build()
         .new_agent()
 }
@@ -83,9 +85,15 @@ fn get_json(agent: &ureq::Agent, url: &str) -> Result<serde_json::Value, String>
     let mut resp = agent
         .get(url)
         .call()
-        .map_err(|e| format!("no connection ({e})"))?;
-    if !resp.status().is_success() {
-        return Err(format!("the weather service said {}", resp.status()));
+        .map_err(|e| format!("couldn't reach the weather service ({e})"))?;
+    match resp.status().as_u16() {
+        200..=299 => {}
+        429 => return Err("the weather service is busy; trying again in a few minutes".into()),
+        code => {
+            return Err(format!(
+                "the weather service answered with an error ({code})"
+            ))
+        }
     }
     let text = resp
         .body_mut()

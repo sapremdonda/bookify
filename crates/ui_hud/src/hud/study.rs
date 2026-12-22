@@ -2,7 +2,7 @@
 
 use egui::{Align2, Color32, RichText, Ui, Vec2};
 
-use super::{overlay_frame, Hud, HudAction};
+use super::{overlay_frame, scroll_body, Hud, HudAction, Slot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FocusPhase {
@@ -133,14 +133,20 @@ impl Hud {
         study: &StudyView<'_>,
         actions: &mut Vec<HudAction>,
     ) {
+        let body_h = self.body_height();
         let f = &study.focus;
-        egui::Window::new("⏱ Focus timer")
-            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, self.top_bar_bottom))
+        self.place(
+                ctx,
+                egui::Window::new("⏱ Focus timer"),
+                Slot::Center,
+                false,
+            )
             .resizable(false)
             .collapsible(false)
             .frame(overlay_frame(night))
             .open(&mut self.focus_open)
             .show(ctx, |ui| {
+                scroll_body(ui, body_h, |ui| {
                 let (title, colour) = match f.phase {
                     FocusPhase::Idle => ("Ready when you are", None),
                     FocusPhase::Focus => ("Focus", Some(Color32::from_rgb(220, 90, 60))),
@@ -189,18 +195,25 @@ impl Hud {
                 ui.weak("Every fourth break is three times as long. On breaks the lamp dims and the birds outside get louder.");
                 ui.label(format!("Sessions finished today: {}", f.finished_today));
             });
+            });
     }
 
     pub(super) fn stats_panel(&mut self, ctx: &egui::Context, night: bool, study: &StudyView<'_>) {
+        let body_h = self.body_height();
         let s = &study.stats;
-        egui::Window::new("📊 Reading statistics")
-            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, self.top_bar_bottom))
+        self.place(
+                ctx,
+                egui::Window::new("📊 Reading statistics"),
+                Slot::Center,
+                false,
+            )
             .default_width(320.0)
             .resizable(false)
             .collapsible(false)
             .frame(overlay_frame(night))
             .open(&mut self.stats_open)
             .show(ctx, |ui| {
+                scroll_body(ui, body_h, |ui| {
                 egui::Grid::new("stats_grid").num_columns(2).spacing([18.0, 6.0]).show(ui, |ui| {
                     ui.label("Today");
                     ui.label(RichText::new(fmt_duration(s.today_secs)).strong());
@@ -232,6 +245,7 @@ impl Hud {
                 week_chart(ui, s.week);
                 ui.weak("Time counts while a book is open, the window is active and you've done something in the last two minutes.");
             });
+            });
     }
 
     pub(super) fn cards_panel(
@@ -241,15 +255,21 @@ impl Hud {
         study: &StudyView<'_>,
         actions: &mut Vec<HudAction>,
     ) {
+        let body_h = self.body_height();
         let mut open = self.cards_open;
-        egui::Window::new("🃏 Flashcards")
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        self.place(
+                ctx,
+                egui::Window::new("🃏 Flashcards"),
+                Slot::Center,
+                false,
+            )
             .default_width(420.0)
             .resizable(false)
             .collapsible(false)
             .frame(overlay_frame(night))
             .open(&mut open)
             .show(ctx, |ui| {
+                scroll_body(ui, body_h, |ui| {
                 ui.set_min_width(380.0);
                 let Some(card) = study.card else {
                     if study.reviewed > 0 {
@@ -300,6 +320,7 @@ impl Hud {
                         }
                     });
                 }
+            });
             });
         if !open {
             self.cards_open = false;
