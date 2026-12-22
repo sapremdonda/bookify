@@ -39,6 +39,8 @@ pub struct BookRecord {
     pub current_page: u32,
     /// Unix seconds.
     pub last_opened: i64,
+    /// Cover cloth colour picked from the first page (0xRRGGBB, sRGB), once known.
+    pub cover_rgb: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -142,7 +144,9 @@ const MIGRATIONS: &[&str] = &[
         lapses       INTEGER NOT NULL DEFAULT 0
     );
     "#,
-    // v5+: append here, e.g. "ALTER TABLE books ADD COLUMN content_hash TEXT;"
+    // v5: the cover colour of each book (for its spine on the shelf)
+    "ALTER TABLE books ADD COLUMN cover_rgb INTEGER;",
+    // v6+: append here, e.g. "ALTER TABLE books ADD COLUMN content_hash TEXT;"
     // TODO: identify books by a content hash (first/last 64 KiB + size) as well as the
     // path, so moving or renaming a PDF keeps its progress/bookmarks/notes.
 ];
@@ -228,7 +232,7 @@ impl Library {
             params![key, title, page_count, size, ts],
         )?;
         let rec = self.conn.query_row(
-            "SELECT id, path, title, page_count, current_page, last_opened
+            "SELECT id, path, title, page_count, current_page, last_opened, cover_rgb
                  FROM books WHERE path = ?1",
             [&key],
             row_to_book,
@@ -240,7 +244,7 @@ impl Library {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, path, title, page_count, current_page, last_opened
+                "SELECT id, path, title, page_count, current_page, last_opened, cover_rgb
                  FROM books WHERE id = ?1",
                 [id.0],
                 row_to_book,
@@ -251,7 +255,7 @@ impl Library {
     /// Most recently opened books first.
     pub fn recent_books(&self, limit: usize) -> Result<Vec<BookRecord>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id, path, title, page_count, current_page, last_opened
+            "SELECT id, path, title, page_count, current_page, last_opened, cover_rgb
              FROM books ORDER BY last_opened DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map([limit as i64], row_to_book)?;
@@ -262,6 +266,14 @@ impl Library {
     pub fn forget_book(&self, id: BookId) -> Result<()> {
         self.conn
             .execute("DELETE FROM books WHERE id = ?1", [id.0])?;
+        Ok(())
+    }
+
+    pub fn set_cover_color(&self, id: BookId, rgb: u32) -> Result<()> {
+        self.conn.execute(
+            "UPDATE books SET cover_rgb = ?2 WHERE id = ?1",
+            params![id.0, rgb as i64],
+        )?;
         Ok(())
     }
 
@@ -481,6 +493,7 @@ fn row_to_book(r: &rusqlite::Row<'_>) -> rusqlite::Result<BookRecord> {
         page_count: r.get(3)?,
         current_page: r.get(4)?,
         last_opened: r.get(5)?,
+        cover_rgb: r.get::<_, Option<i64>>(6)?.map(|v| v as u32),
     })
 }
 

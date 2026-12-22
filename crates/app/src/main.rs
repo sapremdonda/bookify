@@ -10,6 +10,7 @@
 
 mod annotations;
 mod app;
+mod bookobj;
 mod gpu;
 mod logging;
 mod paths;

@@ -447,7 +447,10 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
             let grain = value_noise(vec2<f32>(w.x * 1.5, w.y * 30.0));
             let streak = value_noise(vec2<f32>(w.x * 0.4, w.y * 4.0));
             base = tint * (0.8 + 0.25 * grain + 0.2 * streak);
-            let sd = sd_box(w.xy, g.book_extent.xy);
+            // A shut book only covers the right half (w = how shut, 0..1).
+            let shut = g.book_extent.w * 0.5;
+            let ext = g.book_extent.xy;
+            let sd = sd_box(w.xy - vec2<f32>(ext.x * shut, 0.0), vec2<f32>(ext.x * (1.0 - shut), ext.y));
             occlusion = select(1.0, mix(0.35, 1.0, smoothstep(-0.01, 0.14, sd)), n.z > 0.5);
             spec_k = 0.25;
         }

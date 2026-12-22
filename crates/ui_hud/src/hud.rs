@@ -165,6 +165,8 @@ pub struct HudModel<'a> {
     /// Liquid glass is active this frame (panels draw transparent).
     pub glass_active: bool,
     pub study: StudyView<'a>,
+    /// A label to show by the pointer (e.g. the title of a book on the shelf).
+    pub pointer_label: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -423,6 +425,24 @@ impl Hud {
                 });
         }
 
+        if let (Some(label), Some(pos)) = (model.pointer_label, ctx.pointer_hover_pos()) {
+            egui::Area::new(egui::Id::unique("hud_pointer_label"))
+                .order(egui::Order::Tooltip)
+                .fixed_pos(pos + Vec2::new(16.0, 12.0))
+                .interactable(false)
+                .show(&ctx, |ui| {
+                    // Solid: the glass renderer only draws behind panels, not tooltips.
+                    let fill = if model.night {
+                        Color32::from_rgba_unmultiplied(24, 22, 20, 235)
+                    } else {
+                        Color32::from_rgba_unmultiplied(250, 246, 238, 240)
+                    };
+                    overlay_frame(model.night).fill(fill).show(ui, |ui| {
+                        ui.label(RichText::new(label).strong());
+                        ui.weak("Click to open");
+                    });
+                });
+        }
         if !self.visible {
             return actions;
         }
@@ -1266,6 +1286,7 @@ mod tests {
             settings: SettingsView::default(),
             glass_active: false,
             study: StudyView::default(),
+            pointer_label: None,
         }
     }
 
@@ -1288,6 +1309,7 @@ mod tests {
             settings: SettingsView::default(),
             glass_active: true,
             study: StudyView::default(),
+            pointer_label: Some("A book"),
         };
         assert!(run(&mut hud, &model).is_empty());
         // Closed by the reader: it stays closed (its ✕ works with no book open).
@@ -1414,6 +1436,7 @@ mod tests {
                     speech_available: true,
                     ..Default::default()
                 },
+                pointer_label: None,
             };
             run(&mut hud, &model);
         }

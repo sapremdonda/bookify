@@ -65,6 +65,8 @@ struct Pointer {
     pan_last: Option<Vec2>,
     rotate_last: Option<Vec2>,
     scroll_accum: f32,
+    /// Left button went down on a shut cover (lifting it by hand).
+    cover_press: Option<Vec2>,
 }
 
 struct Press {
@@ -120,6 +122,10 @@ pub struct App {
     read_aloud: bool,
     /// Cached statistics for the HUD, and when they were read.
     stats: StatsCache,
+    /// Recent books standing on the shelf: (file, title, spine).
+    shelf: Vec<(PathBuf, String, render_3d::ShelfBook)>,
+    /// Spine under the pointer.
+    shelf_hover: Option<usize>,
 }
 
 #[derive(Default)]
@@ -196,6 +202,8 @@ impl App {
             speaker: crate::speech::Speaker::new(speech_rate),
             read_aloud: false,
             stats: StatsCache::default(),
+            shelf: Vec::new(),
+            shelf_hover: None,
             engine,
             library,
             gfx: None,
@@ -294,10 +302,19 @@ impl App {
     }
 
     fn refresh_recent(&mut self) {
-        self.recent = self
-            .library
-            .recent_books(20)
-            .unwrap_or_default()
+        let books = self.library.recent_books(20).unwrap_or_default();
+        self.shelf = books
+            .iter()
+            .filter(|b| b.path.exists())
+            .map(|b| {
+                (
+                    b.path.clone(),
+                    b.title.clone(),
+                    crate::bookobj::shelf_book(&b.title, b.page_count, b.cover_rgb),
+                )
+            })
+            .collect();
+        self.recent = books
             .into_iter()
             .map(|b| RecentEntry {
                 missing: !b.path.exists(),
@@ -355,13 +372,13 @@ impl App {
                     }
                     match Reader::new(info, &self.library) {
                         Ok(reader) => {
+                            self.set_status("Click the cover (or press →) to open the book.");
                             // Extract text for search/highlighting, nearest pages first.
                             let n = reader.info.page_count;
                             let here = reader.progress_page().min(n.saturating_sub(1));
                             self.engine
                                 .request_text(reader.doc, (here..n).chain(0..here));
                             self.reader = Some(reader);
-                            self.status = None;
                             self.hud.shelf_open = false;
                             self.frame_camera();
                             self.refresh_recent();
@@ -376,9 +393,17 @@ impl App {
                     self.set_status(format!("Could not open {}: {error}", path.display()));
                 }
                 PdfEvent::PageReady(img) => {
-                    if let (Some(r), Some(g)) = (&self.reader, &mut self.gfx) {
+                    if let (Some(r), Some(g)) = (&mut self.reader, &mut self.gfx) {
                         if img.doc == r.doc {
                             g.book.upload_page(&g.gpu.device, &g.gpu.queue, &img);
+                            if img.key.page == 0 && r.cover_color.is_none() {
+                                let c = crate::bookobj::cover_color(&img, &r.info.title);
+                                r.cover_color = Some(c);
+                                let _ = self
+                                    .library
+                                    .set_cover_color(r.book_id, crate::bookobj::to_rgb(c));
+                                self.refresh_recent();
+                            }
                         }
                     }
                 }
@@ -607,9 +632,22 @@ impl App {
     }
 
     fn flip(&mut self, dir: TurnDir) {
-        if let Some(r) = &mut self.reader {
-            r.turner.flip(dir);
+        let Some(r) = &mut self.reader else { return };
+        if !r.cover.is_open() {
+            // A shut book: "next" lifts the cover.
+            if dir == TurnDir::Forward && r.cover.target > 0.0 {
+                r.cover.open();
+                self.audio.play(audio::Sfx::PageTurn);
+            }
+            return;
         }
+        if dir == TurnDir::Backward && r.spread() == 0 && r.turner.is_idle() {
+            // Before the first page: shut the book.
+            r.close_cover();
+            self.audio.play(audio::Sfx::PageTurn);
+            return;
+        }
+        r.turner.flip(dir);
     }
 
     fn after_highlight_change<T>(&mut self, result: Result<T, impl std::fmt::Display>) {
@@ -1009,6 +1047,32 @@ impl App {
     fn on_mouse_button(&mut self, button: MouseButton, state: ElementState) {
         match (button, state) {
             (MouseButton::Left, ElementState::Pressed) => {
+                // A recent book on the shelf: take it down and open it.
+                if let Some(i) = self.shelf_hover {
+                    if let Some((path, _, _)) = self.shelf.get(i).cloned() {
+                        let current = self.reader.as_ref().map(|r| r.info.path.clone());
+                        if current.as_deref() != Some(path.as_path()) {
+                            self.open_book(&path);
+                        }
+                        if self.camera.mode() == CameraMode::LookAround {
+                            self.camera.toggle_look_around();
+                        }
+                        return;
+                    }
+                }
+                // A shut book: lift the cover.
+                if let Some(r) = &self.reader {
+                    if !r.cover.is_open() {
+                        let ext = r.geometry().cover_half_extents();
+                        let on_book = self
+                            .pick(self.pointer.pos)
+                            .is_some_and(|(p, _, _)| p.x.abs() <= ext.x && p.y.abs() <= ext.y);
+                        if on_book {
+                            self.pointer.cover_press = Some(self.pointer.pos);
+                            return;
+                        }
+                    }
+                }
                 // Highlighter (or Shift+drag): select text instead of turning the page.
                 if self.highlighter || self.modifiers.shift_key() {
                     if let Some((page, i)) = self.char_at(self.pointer.pos) {
@@ -1044,6 +1108,19 @@ impl App {
                 });
             }
             (MouseButton::Left, ElementState::Released) => {
+                if self.pointer.cover_press.take().is_some() {
+                    if let Some(r) = &mut self.reader {
+                        if r.cover.dragging {
+                            r.cover.release();
+                        } else {
+                            r.cover.open();
+                        }
+                        if r.cover.target == 0.0 {
+                            self.audio.play(audio::Sfx::PageTurn);
+                        }
+                    }
+                    return;
+                }
                 if self.selection.is_some() {
                     self.finish_selection();
                     return;
@@ -1080,6 +1157,31 @@ impl App {
         if let Some(last) = self.pointer.rotate_last {
             self.camera.rotate_pixels(pos - last);
             self.pointer.rotate_last = Some(pos);
+        }
+        // Spine under the pointer (the shelf is behind the reader, so mostly when looking
+        // around).
+        let (origin, dir) = self.camera.ray(pos);
+        let boxes = render_3d::shelf_boxes(
+            &self.room,
+            &self.shelf.iter().map(|(_, _, b)| *b).collect::<Vec<_>>(),
+        );
+        self.shelf_hover = boxes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (min, max))| {
+                render_3d::ray_box(origin, dir, *min, *max).map(|t| (i, t))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i);
+        if let Some(at) = self.pointer.cover_press {
+            let world = self.pick(pos).map(|(p, _, _)| p);
+            if let (Some(r), Some(w)) = (&mut self.reader, world) {
+                if r.cover.dragging || at.distance(pos) > 6.0 {
+                    let reach = r.geometry().cover_half_extents().x;
+                    r.cover.drag_to(w.x, reach);
+                }
+            }
+            return;
         }
         if let Some(sel) = self.selection {
             let head = self.uv_on_page(pos, sel.page).and_then(|(u, v)| {
@@ -1134,8 +1236,9 @@ impl App {
     // ------------------------------------------------------------------ frame
 
     fn is_animating(&self) -> bool {
-        self.reader.as_ref().is_some_and(|r| !r.turner.is_idle())
-            || !self.camera.is_settled()
+        self.reader.as_ref().is_some_and(|r| {
+            !r.turner.is_idle() || r.cover.dragging || r.cover.angle != r.cover.target
+        }) || !self.camera.is_settled()
             || self.loading_pages > 0
     }
 
@@ -1161,6 +1264,7 @@ impl App {
 
         // Advance animations.
         if let Some(r) = &mut self.reader {
+            r.update_cover(dt);
             if r.turner.update(dt).is_some_and(|s| s.turned) {
                 self.hud.on_spread_changed();
                 self.tracker.page_turned(2);
@@ -1282,6 +1386,10 @@ impl App {
                 frame_ms: g.governor.average_frame_ms(),
             },
             glass_active: glass_mode != render_3d::GlassMode::Off,
+            pointer_label: self
+                .shelf_hover
+                .and_then(|i| self.shelf.get(i))
+                .map(|(_, title, _)| title.as_str()),
             study: ui_hud::StudyView {
                 focus: ui_hud::FocusView {
                     phase: match self.focus.phase {
@@ -1359,6 +1467,15 @@ impl App {
                     (PageSlot::Blank, PageSlot::Blank, None),
                 ),
             };
+            let ribbons = match &self.reader {
+                Some(r) if r.cover.is_open() => {
+                    let (l, rt) = r.visible_pages();
+                    crate::bookobj::ribbons(&r.bookmarks, l, rt, r.info.page_count)
+                }
+                _ => Vec::new(),
+            };
+            let shelf_books: Vec<render_3d::ShelfBook> =
+                self.shelf.iter().map(|(_, _, b)| *b).collect();
             let scene = BookScene {
                 marks: &self.page_marks,
                 camera: &self.camera,
@@ -1368,12 +1485,15 @@ impl App {
                 left,
                 right,
                 turning,
-                cover_angle: 0.0,
-                cover_color: None,
-                cover_art: None,
-                wear: 0.0,
-                ribbons: &[],
-                shelf: &[],
+                cover_angle: self.reader.as_ref().map_or(0.0, |r| r.cover.angle),
+                cover_color: self.reader.as_ref().and_then(|r| r.cover_color),
+                cover_art: self.reader.as_ref().map(|_| 0),
+                wear: self
+                    .stats
+                    .book
+                    .map_or(0.0, |b| crate::bookobj::wear(b.seconds)),
+                ribbons: &ribbons,
+                shelf: &shelf_books,
             };
             // Quality level → anti-aliasing, shader detail and render scale.
             let level = g.governor.level();

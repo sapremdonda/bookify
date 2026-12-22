@@ -30,13 +30,18 @@ pub struct Reader {
     /// Index of the hit last jumped to.
     pub search_current: Option<usize>,
     last_requests: Vec<RenderRequest>,
+    /// The front cover: the book opens shut, at the first spread.
+    pub cover: crate::bookobj::Cover,
+    /// Cover cloth colour (from the first page, once seen).
+    pub cover_color: Option<glam::Vec3>,
 }
 
 impl Reader {
     pub fn new(info: DocumentInfo, library: &Library) -> anyhow::Result<Self> {
         let record = library.open_book(&info.path, &info.title, info.page_count)?;
         let layout = SpreadLayout::new(info.page_count);
-        let spread = layout.spread_of_page(record.current_page);
+        // The book lies shut on the desk; lifting the cover goes back to the saved page.
+        let spread = 0;
         let toc = info
             .outline
             .iter()
@@ -63,6 +68,8 @@ impl Reader {
             search_items: Vec::new(),
             search_current: None,
             last_requests: Vec::new(),
+            cover: crate::bookobj::Cover::closed(record.current_page),
+            cover_color: record.cover_rgb.map(crate::bookobj::from_rgb),
         };
         reader.reload_annotations(library)?;
         Ok(reader)
@@ -219,6 +226,10 @@ impl Reader {
     }
 
     pub fn progress_page(&self) -> u32 {
+        // While shut (or still riffling back), the saved place is the real position.
+        if let Some(p) = self.cover.resume {
+            return p;
+        }
         self.layout.progress_page(self.spread())
     }
 
@@ -287,8 +298,26 @@ impl Reader {
             }
             None => self.layout.left_fraction(self.spread()),
         };
+        // A lifted cover takes every page with it on the right.
+        let lf = if self.cover.is_open() { lf } else { 0.0 };
         // TODO: per-page aspect for PDFs that mix page sizes (currently page 0 decides).
         BookGeometry::new(self.info.aspect(0), self.info.page_count, lf)
+    }
+
+    /// Animate the cover; once it lies open, riffle to the saved page.
+    pub fn update_cover(&mut self, dt: f32) -> bool {
+        let moving = self.cover.update(dt);
+        if self.cover.is_open() {
+            if let Some(p) = self.cover.resume.take() {
+                self.go_to_page(p);
+            }
+        }
+        moving
+    }
+
+    /// Shut the book (from the first spread).
+    pub fn close_cover(&mut self) {
+        self.cover.close(0);
     }
 
     /// Static left/right pages and the turning sheet, if any.

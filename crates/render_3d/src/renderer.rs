@@ -714,7 +714,12 @@ impl BookRenderer {
             paper_tint: v4(e.paper_tint, e.contrast),
             shadow_rows,
             shadow_params,
-            book_extent: [ext.x, ext.y, r.floor_z, 0.0],
+            book_extent: [
+                ext.x,
+                ext.y,
+                r.floor_z,
+                (scene.cover_angle / PI).clamp(0.0, 1.0),
+            ],
         };
         queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
     }

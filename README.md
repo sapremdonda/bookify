@@ -225,6 +225,13 @@ env_logger        = "0.11.13"
 
 The HUD has a top bar (open, shelf, contents and notes, bookmark, room, lamp, look around, zoom, help) and a bottom navigator (first/previous/next/last, page slider, *go to page* box). The **Reading tools** window has four tabs: the PDF outline (TOC), your bookmarks, your highlights, and a note editor for each visible page plus a list of all notes. The **Shelf** lists recently opened books with their progress. The **🏠 Room** panel sets the time of day (follow your computer's clock, or pick an hour), the weather, the desk lamp and ceiling light brightness, and "night paper" (warmer, softer pages for reading in the dark).
 
+### The book on the desk
+
+* A book opens **shut** on the desk, its cover printed with the first page and bound in cloth coloured to match it (or a classic bookcloth colour for plain title pages). **Click the cover, drag it open by hand, or press →** to lift it. The pages then riffle back to where you left off. Going back past the first page shuts the book again.
+* **Ribbon bookmarks:** up to three satin ribbons for the bookmarks nearest your page. A ribbon lies across the page when its bookmark is open, or hangs out from between the pages at the right depth, trailing onto the desk.
+* **Wear:** the more hours you spend in a book, the more its cover corners and edges rub pale and its page edges yellow.
+* **The shelf:** your recent books stand on the bookshelf behind you, spines in their cover colours and as thick as the books. In look-around mode (`V`), point at one to see its title and click it to take it down and open it.
+
 ### Book formats
 
 * **PDF** pages are drawn by PDFium.
