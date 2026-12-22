@@ -223,9 +223,12 @@ fn sky_color(d: vec3<f32>) -> vec3<f32> {
         col = mix(col, cloud_col, cover * smoothstep(0.0, 0.08, d.z));
     }
 
-    // Distant hills, with a few lit windows at night.
-    let az = atan2(d.x, d.y);
-    let hill = 0.05 + 0.045 * fbm(vec2<f32>(az * 3.0, 1.0)) + 0.02 * sin(az * 5.0);
+    // Distant hills, with a few lit windows at night. From the train they slide past;
+    // the cabin looks out on taller mountains.
+    let theme = u32(g.window_light.w + 0.5);
+    let az = atan2(d.x, d.y) + select(0.0, t * 0.012, theme == 4u);
+    let mountains = select(1.0, 2.6, theme == 3u);
+    let hill = 0.05 + (0.045 * fbm(vec2<f32>(az * 3.0, 1.0)) + 0.02 * sin(az * 5.0)) * mountains;
     if (d.z < hill) {
         let haze = smoothstep(-0.2, hill, d.z);
         var ground = mix(season_ground(vec2<f32>(az * 4.0, d.z * 40.0)), g.sky_horizon.rgb * 0.7, haze * 0.6);
@@ -236,14 +239,72 @@ fn sky_color(d: vec3<f32>) -> vec3<f32> {
             let lights = step(0.9985, hash21(floor(lp))) * band;
             ground += vec3<f32>(1.0, 0.75, 0.4) * lights * (night - 0.4) * 2.0;
         }
+        // Snow on the cabin's mountain tops.
+        if (theme == 3u) {
+            let cap = smoothstep(hill - 0.03, hill - 0.005, d.z) * smoothstep(0.1, 0.16, hill);
+            ground = mix(ground, vec3<f32>(0.85, 0.87, 0.92) * mix(1.0, 0.1, night), cap);
+        }
         col = ground;
     }
+    col = scenery(d, theme, night, t, col);
 
     // Fog / rain haze.
     let haze_amt = clamp(g.sky_horizon.w + g.weather.x * 0.35, 0.0, 0.95);
     col = mix(col, g.sky_horizon.rgb * 0.9 + vec3<f32>(0.02), haze_amt * (1.0 - up * 0.5));
     // Lightning.
     col += vec3<f32>(0.35, 0.38, 0.45) * g.sun_color.w;
+    return col;
+}
+
+// What each room looks out on, in front of the hills: a street of shops and flats
+// (café), pine forest (cabin), telegraph poles and fields rushing by (train).
+fn scenery(d: vec3<f32>, theme: u32, night: f32, t: f32, col_in: vec3<f32>) -> vec3<f32> {
+    var col = col_in;
+    let az = atan2(d.x, d.y);
+    if (theme == 2u) {
+        // Buildings across the street.
+        let block = floor(az * 9.0);
+        let h = 0.18 + 0.22 * hash21(vec2<f32>(block, 3.0));
+        if (d.z < h) {
+            let tint = vec3<f32>(0.55, 0.38, 0.3) * (0.7 + 0.5 * hash21(vec2<f32>(block, 7.0)));
+            var facade = tint * mix(luminance(g.sky_horizon.rgb) * 1.3 + 0.05, 0.05, night);
+            let cell = vec2<f32>(fract(az * 9.0) * 6.0, d.z * 26.0);
+            let win = step(0.25, fract(cell.x)) * step(fract(cell.x), 0.75) * step(0.3, fract(cell.y)) * step(fract(cell.y), 0.8);
+            let lit = step(0.55, hash21(floor(cell) + vec2<f32>(block * 13.0, 1.0)));
+            let glass = mix(g.sky_horizon.rgb * 0.5, vec3<f32>(1.0, 0.78, 0.45) * lit * 1.4, night);
+            facade = mix(facade, glass, win * step(0.04, d.z));
+            // Pavement and road at the bottom.
+            facade = mix(facade, vec3<f32>(0.3, 0.3, 0.32) * mix(1.0, 0.15, night), step(d.z, 0.04));
+            col = facade;
+        }
+    } else if (theme == 3u) {
+        // Pine trees: rows of jagged triangles near the horizon.
+        let x = az * 40.0;
+        let i = floor(x);
+        let fx = abs(fract(x) - 0.5) * 2.0;
+        let tree_h = 0.07 + 0.08 * hash21(vec2<f32>(i, 5.0));
+        let top = tree_h * (1.0 - fx);
+        if (d.z < top) {
+            let snow = g.weather.w * step(0.5, fract(d.z * 60.0 + fx * 3.0));
+            var tree = vec3<f32>(0.05, 0.11, 0.07) * (0.6 + luminance(g.sky_horizon.rgb)) * mix(1.0, 0.15, night);
+            tree = mix(tree, vec3<f32>(0.8, 0.82, 0.86) * mix(1.0, 0.12, night), snow * 0.6);
+            col = tree;
+        }
+    } else if (theme == 4u) {
+        // Telegraph poles flick past, with wires dipping between them.
+        let x = az * 2.2 + t * 0.7;
+        let px = fract(x);
+        let pole = smoothstep(0.012, 0.004, abs(px - 0.5)) * step(d.z, 0.32);
+        let sag = 0.27 - 0.04 * sin(px * 3.14159);
+        let wire = smoothstep(0.0025, 0.0, abs(d.z - sag)) + smoothstep(0.0025, 0.0, abs(d.z - sag + 0.03));
+        let dark = vec3<f32>(0.08, 0.07, 0.06) * mix(1.0, 0.3, night);
+        col = mix(col, dark, clamp(pole + wire * 0.7, 0.0, 1.0));
+        // The near embankment blurs by.
+        if (d.z < 0.02) {
+            let streak = value_noise(vec2<f32>(az * 30.0 + t * 8.0, d.z * 40.0));
+            col = season_ground(vec2<f32>(az * 4.0 + t, 3.0)) * (0.6 + 0.3 * streak) * mix(1.0, 0.12, night);
+        }
+    }
     return col;
 }
 
@@ -546,6 +607,14 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
         case 10u: {
             base = vec3<f32>(0.95);
             emissive = g.ceil_color.rgb * g.ceil_pos.w * 2.5;
+        }
+        case 12u: {
+            // Fire: flickering orange, hotter (yellower) low down.
+            let t = g.camera_pos.w;
+            let flick = 0.65 + 0.35 * value_noise(vec2<f32>(t * 6.0 + w.y * 3.0, w.z * 4.0 - t * 5.0));
+            let hot = clamp(1.0 - (w.z - g.book_extent.z) * 0.6, 0.0, 1.0);
+            base = vec3<f32>(0.1);
+            emissive = mix(vec3<f32>(1.0, 0.3, 0.05), vec3<f32>(1.0, 0.75, 0.3), hot) * flick * 3.0;
         }
         default: {
             base = tint;

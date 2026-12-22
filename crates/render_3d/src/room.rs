@@ -36,10 +36,62 @@ pub enum RoomMaterial {
     CeilingGlow = 10,
     /// Painted metal / plastic.
     Metal = 11,
+    /// Flickering fire (the cabin's fireplace).
+    Fire = 12,
+}
+
+/// Where you read: the room around the desk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum RoomTheme {
+    #[default]
+    Bedroom,
+    Library,
+    Cafe,
+    Cabin,
+    Train,
+}
+
+impl RoomTheme {
+    pub const ALL: [Self; 5] = [
+        Self::Bedroom,
+        Self::Library,
+        Self::Cafe,
+        Self::Cabin,
+        Self::Train,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bedroom => "Bedroom",
+            Self::Library => "Library",
+            Self::Cafe => "Café",
+            Self::Cabin => "Cabin",
+            Self::Train => "Train",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Bedroom => "bedroom",
+            Self::Library => "library",
+            Self::Cafe => "cafe",
+            Self::Cabin => "cabin",
+            Self::Train => "train",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.key() == s)
+    }
+
+    /// Shader id (what the window looks out on).
+    pub fn id(self) -> f32 {
+        self as u32 as f32
+    }
 }
 
 impl RoomMaterial {
-    pub const ALL: [RoomMaterial; 9] = [
+    pub const ALL: [RoomMaterial; 10] = [
         Self::Desk,
         Self::Plaster,
         Self::Floor,
@@ -49,6 +101,7 @@ impl RoomMaterial {
         Self::LampGlow,
         Self::CeilingGlow,
         Self::Metal,
+        Self::Fire,
     ];
 
     pub fn id(self) -> f32 {
@@ -103,6 +156,7 @@ pub struct RoomLayout {
     pub ceiling_light: Vec3,
     /// Reader's eye when sitting in the chair (look-around camera).
     pub head: Vec3,
+    pub theme: RoomTheme,
 }
 
 const WALL: f32 = 0.35;
@@ -119,6 +173,7 @@ struct Parts {
     lamp_glow: Mesh,
     ceiling_glow: Mesh,
     metal: Mesh,
+    fire: Mesh,
 }
 
 impl RoomLayout {
@@ -146,7 +201,23 @@ impl RoomLayout {
             lamp_dir: (Vec3::new(0.15, -0.15, desk_z) - lamp_pos).normalize(),
             ceiling_light: Vec3::new(1.0, -5.0, floor_z + 10.25),
             head: Vec3::new(0.0, -2.9, desk_z + 2.25),
+            theme: RoomTheme::Bedroom,
         }
+    }
+
+    /// The same desk and window in another kind of room.
+    pub fn with_theme(mut self, theme: RoomTheme) -> Self {
+        self.theme = theme;
+        if theme == RoomTheme::Train {
+            // A narrow carriage with a lower ceiling.
+            self.x_min = -4.2;
+            self.x_max = 4.6;
+            self.y_min = -9.0;
+            self.ceiling_z = self.floor_z + 8.4;
+            self.ceiling_light.z = self.floor_z + 8.25;
+            self.ceiling_light.x = 0.2;
+        }
+        self
     }
 
     pub fn inner_min(&self) -> Vec3 {
@@ -161,13 +232,25 @@ impl RoomLayout {
     pub fn build(&self) -> Vec<(RoomMaterial, Mesh)> {
         let mut p = Parts::default();
         self.shell(&mut p.plaster, &mut p.floor);
+        self.theme_walls(&mut p);
         self.window_parts(&mut p);
         self.desk(&mut p.desk, &mut p.wood);
         self.lamp(&mut p);
         self.ceiling_fixture(&mut p);
         self.chair(&mut p.wood, &mut p.fabric);
-        self.bed(&mut p.wood, &mut p.fabric);
-        self.bookshelf(&mut p.wood, &mut p.fabric);
+        match self.theme {
+            RoomTheme::Bedroom => {
+                self.bed(&mut p.wood, &mut p.fabric);
+                self.bookshelf(&mut p.wood, &mut p.fabric);
+            }
+            RoomTheme::Library => {
+                self.bookshelf(&mut p.wood, &mut p.fabric);
+                self.library(&mut p);
+            }
+            RoomTheme::Cafe => self.cafe(&mut p),
+            RoomTheme::Cabin => self.cabin(&mut p),
+            RoomTheme::Train => self.train(&mut p),
+        }
         self.extras(&mut p);
         let out = vec![
             (RoomMaterial::Desk, p.desk),
@@ -179,6 +262,7 @@ impl RoomLayout {
             (RoomMaterial::LampGlow, p.lamp_glow),
             (RoomMaterial::CeilingGlow, p.ceiling_glow),
             (RoomMaterial::Metal, p.metal),
+            (RoomMaterial::Fire, p.fire),
         ];
         out.into_iter()
             .filter(|(_, m)| !m.indices.is_empty())
@@ -480,6 +564,11 @@ impl RoomLayout {
         fabric.with_tint(Vec3::ONE);
     }
 
+    /// Whether this room has the bookshelf for recent books.
+    pub fn has_shelf(&self) -> bool {
+        matches!(self.theme, RoomTheme::Bedroom | RoomTheme::Library)
+    }
+
     /// The stretch of shelf kept free for the reader's recent books.
     pub fn recent_shelf(&self) -> ShelfArea {
         let f = self.floor_z;
@@ -553,6 +642,387 @@ impl RoomLayout {
         }
         wood.with_tint(Vec3::ONE);
         books.with_tint(Vec3::ONE);
+    }
+
+    /// Wall finishes laid over the plain plaster shell.
+    fn theme_walls(&self, p: &mut Parts) {
+        let (x0, x1, y0, y1, f, c) = (
+            self.x_min,
+            self.x_max,
+            self.y_min,
+            self.y_max,
+            self.floor_z,
+            self.ceiling_z,
+        );
+        let w = &self.window;
+        let t = 0.04; // panels stand just proud of the wall
+                      // Covers every wall face except the window opening.
+        let panel = |m: &mut Mesh, z0: f32, z1: f32| {
+            m.cuboid(Vec3::new(x0, y0, z0), Vec3::new(x0 + t, y1, z1));
+            m.cuboid(Vec3::new(x1 - t, y0, z0), Vec3::new(x1, y1, z1));
+            m.cuboid(Vec3::new(x0, y0, z0), Vec3::new(x1, y0 + t, z1));
+            for (a, b) in [(x0, w.x0), (w.x1, x1)] {
+                m.cuboid(Vec3::new(a, y1 - t, z0), Vec3::new(b, y1, z1));
+            }
+            let (lo, hi) = (z0.max(f), z1.min(w.z0));
+            if hi > lo {
+                m.cuboid(Vec3::new(w.x0, y1 - t, lo), Vec3::new(w.x1, y1, hi));
+            }
+            let (lo, hi) = (z0.max(w.z1), z1.min(c));
+            if hi > lo {
+                m.cuboid(Vec3::new(w.x0, y1 - t, lo), Vec3::new(w.x1, y1, hi));
+            }
+        };
+        match self.theme {
+            RoomTheme::Bedroom => {}
+            RoomTheme::Library => {
+                // Dark oak panelling to dado height, deep green walls above.
+                p.wood.with_tint(Vec3::new(0.62, 0.42, 0.28));
+                panel(&mut p.wood, f, f + 3.6);
+                p.plaster.with_tint(Vec3::new(0.42, 0.55, 0.45));
+                panel(&mut p.plaster, f + 3.6, c);
+            }
+            RoomTheme::Cafe => {
+                // Terracotta walls and a cream tiled dado.
+                p.plaster.with_tint(Vec3::new(1.05, 0.74, 0.56));
+                panel(&mut p.plaster, f + 3.0, c);
+                p.metal.with_tint(Vec3::new(0.92, 0.9, 0.82));
+                panel(&mut p.metal, f, f + 3.0);
+            }
+            RoomTheme::Cabin => {
+                // Log walls: stacked rounded logs.
+                p.wood.with_tint(Vec3::new(0.95, 0.7, 0.45));
+                let mut z = f;
+                while z < c {
+                    panel(&mut p.wood, z, (z + 0.55).min(c));
+                    z += 0.6;
+                }
+                p.wood.with_tint(Vec3::new(0.5, 0.36, 0.24));
+                let mut z = f + 0.55;
+                while z < c {
+                    panel(&mut p.wood, z, (z + 0.05).min(c));
+                    z += 0.6;
+                }
+            }
+            RoomTheme::Train => {
+                // Painted carriage panels, a darker band below the windows.
+                p.plaster.with_tint(Vec3::new(0.82, 0.88, 0.8));
+                panel(&mut p.plaster, w.z0, c);
+                p.wood.with_tint(Vec3::new(0.55, 0.36, 0.25));
+                panel(&mut p.wood, f, w.z0);
+            }
+        }
+        p.wood.with_tint(Vec3::ONE);
+        p.plaster.with_tint(Vec3::ONE);
+        p.metal.with_tint(Vec3::ONE);
+    }
+
+    /// Library: tall shelves along the right wall, a reading armchair and a globe.
+    fn library(&self, p: &mut Parts) {
+        let f = self.floor_z;
+        let x1 = self.x_max;
+        let mut seed = 91u32;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed % 10_000) as f32 / 10_000.0
+        };
+        let palette = [
+            Vec3::new(0.5, 0.1, 0.08),
+            Vec3::new(0.1, 0.2, 0.4),
+            Vec3::new(0.15, 0.32, 0.18),
+            Vec3::new(0.65, 0.5, 0.25),
+            Vec3::new(0.25, 0.15, 0.28),
+            Vec3::new(0.8, 0.75, 0.65),
+        ];
+        for (ya, yb) in [(-11.5, -6.6), (-6.0, -1.2)] {
+            p.wood.with_tint(Vec3::new(0.55, 0.36, 0.22));
+            p.wood
+                .cuboid(Vec3::new(x1 - 1.2, ya, f), Vec3::new(x1, yb, f + 9.2));
+            for k in 0..7 {
+                let z = f + 0.2 + k as f32 * 1.3;
+                p.wood.cuboid(
+                    Vec3::new(x1 - 1.3, ya, z - 0.08),
+                    Vec3::new(x1 - 0.05, yb, z),
+                );
+                let mut y = ya + 0.1;
+                while y < yb - 0.3 {
+                    let wdt = 0.12 + rnd() * 0.15;
+                    let h = 0.75 + rnd() * 0.4;
+                    p.fabric.with_tint(
+                        palette[(rnd() * palette.len() as f32) as usize % palette.len()],
+                    );
+                    p.fabric.cuboid(
+                        Vec3::new(x1 - 1.15, y, z),
+                        Vec3::new(x1 - 0.2, y + wdt, z + h),
+                    );
+                    y += wdt + 0.01;
+                }
+            }
+        }
+        // Leather armchair.
+        p.fabric.with_tint(Vec3::new(0.42, 0.16, 0.1));
+        let (ax, ay) = (4.5, -8.5);
+        p.fabric.cuboid(
+            Vec3::new(ax, ay, f + 0.4),
+            Vec3::new(ax + 2.4, ay + 2.2, f + 1.6),
+        );
+        p.fabric.cuboid(
+            Vec3::new(ax, ay - 0.5, f + 0.4),
+            Vec3::new(ax + 2.4, ay, f + 3.8),
+        );
+        p.fabric.cuboid(
+            Vec3::new(ax - 0.4, ay - 0.5, f + 0.4),
+            Vec3::new(ax, ay + 2.2, f + 2.4),
+        );
+        p.fabric.cuboid(
+            Vec3::new(ax + 2.4, ay - 0.5, f + 0.4),
+            Vec3::new(ax + 2.8, ay + 2.2, f + 2.4),
+        );
+        // Globe on a stand.
+        p.metal.with_tint(Vec3::new(0.3, 0.22, 0.12));
+        p.metal
+            .cylinder(Vec3::new(-4.5, -9.5, f), 0.5, 0.15, 2.6, 16, true);
+        p.metal.with_tint(Vec3::new(0.55, 0.62, 0.45));
+        crate::life::ellipsoid(
+            &mut p.metal,
+            Vec3::new(-4.5, -9.5, f + 3.3),
+            Vec3::splat(0.75),
+            12,
+            20,
+        );
+        // Rug.
+        p.fabric.with_tint(Vec3::new(0.45, 0.12, 0.1));
+        p.fabric
+            .cuboid(Vec3::new(-3.6, -7.5, f), Vec3::new(3.6, -1.7, f + 0.04));
+        p.fabric.with_tint(Vec3::ONE);
+        p.wood.with_tint(Vec3::ONE);
+        p.metal.with_tint(Vec3::ONE);
+    }
+
+    /// Café: a counter with an espresso machine along the back, little round tables,
+    /// pendant lights.
+    fn cafe(&self, p: &mut Parts) {
+        let f = self.floor_z;
+        let (y0, x0, x1) = (self.y_min, self.x_min, self.x_max);
+        // Counter.
+        p.wood.with_tint(Vec3::new(0.45, 0.28, 0.18));
+        p.wood.cuboid(
+            Vec3::new(x0 + 1.0, y0, f),
+            Vec3::new(x1 - 1.0, y0 + 1.6, f + 3.8),
+        );
+        p.metal.with_tint(Vec3::new(0.2, 0.2, 0.22));
+        p.metal.cuboid(
+            Vec3::new(x0 + 0.9, y0, f + 3.8),
+            Vec3::new(x1 - 0.9, y0 + 1.75, f + 3.95),
+        );
+        // Espresso machine, grinder, cups.
+        p.metal.with_tint(Vec3::new(0.78, 0.78, 0.8));
+        p.metal.cuboid(
+            Vec3::new(-1.6, y0 + 0.2, f + 3.95),
+            Vec3::new(1.0, y0 + 1.3, f + 5.6),
+        );
+        p.metal.with_tint(Vec3::new(0.15, 0.15, 0.16));
+        p.metal
+            .cylinder(Vec3::new(2.0, y0 + 0.7, f + 3.95), 0.35, 0.3, 1.2, 14, true);
+        p.metal.with_tint(Vec3::new(0.95, 0.94, 0.9));
+        for k in 0..6 {
+            p.metal.cylinder(
+                Vec3::new(-4.0 + k as f32 * 0.45, y0 + 0.9, f + 3.95),
+                0.14,
+                0.17,
+                0.28,
+                10,
+                true,
+            );
+        }
+        // Chalk menu board.
+        p.metal.with_tint(Vec3::new(0.12, 0.13, 0.12));
+        p.metal.cuboid(
+            Vec3::new(-3.0, y0, f + 6.2),
+            Vec3::new(3.0, y0 + 0.08, f + 8.6),
+        );
+        // Little round tables with two stools each.
+        for (tx, ty) in [(5.6, -6.0), (5.6, -9.6), (-4.6, -7.8)] {
+            p.metal.with_tint(Vec3::new(0.2, 0.2, 0.2));
+            p.metal
+                .cylinder(Vec3::new(tx, ty, f), 0.5, 0.08, 2.9, 12, true);
+            p.wood.with_tint(Vec3::new(0.7, 0.52, 0.35));
+            p.wood
+                .cylinder(Vec3::new(tx, ty, f + 2.9), 1.0, 1.0, 0.1, 24, true);
+            for dy in [-1.3, 1.3] {
+                p.metal.with_tint(Vec3::new(0.25, 0.25, 0.25));
+                p.metal
+                    .cylinder(Vec3::new(tx, ty + dy, f), 0.3, 0.05, 1.8, 10, true);
+                p.wood
+                    .cylinder(Vec3::new(tx, ty + dy, f + 1.8), 0.45, 0.45, 0.12, 16, true);
+            }
+            // Pendant light above each table.
+            p.metal.with_tint(Vec3::new(0.15, 0.15, 0.15));
+            p.metal.cylinder(
+                Vec3::new(tx, ty, f + 6.6),
+                0.04,
+                0.04,
+                self.ceiling_z - f - 6.6,
+                6,
+                false,
+            );
+            p.metal
+                .cylinder(Vec3::new(tx, ty, f + 6.0), 0.6, 0.1, 0.6, 16, false);
+            crate::life::ellipsoid(
+                &mut p.ceiling_glow,
+                Vec3::new(tx, ty, f + 6.05),
+                Vec3::splat(0.2),
+                6,
+                10,
+            );
+        }
+        p.wood.with_tint(Vec3::ONE);
+        p.metal.with_tint(Vec3::ONE);
+    }
+
+    /// Cabin: a stone fireplace with a fire, a woven rug, a stack of logs.
+    fn cabin(&self, p: &mut Parts) {
+        let f = self.floor_z;
+        let x1 = self.x_max;
+        let (cy, half) = (-6.5, 2.2);
+        // Stone chimney breast, built around the fire opening.
+        let (oy, oz0, oz1) = (1.2, f + 0.3, f + 2.6);
+        let c = self.ceiling_z;
+        p.plaster.with_tint(Vec3::new(0.55, 0.53, 0.5));
+        p.plaster
+            .cuboid(Vec3::new(x1 - 1.6, cy - half, f), Vec3::new(x1, cy - oy, c));
+        p.plaster
+            .cuboid(Vec3::new(x1 - 1.6, cy + oy, f), Vec3::new(x1, cy + half, c));
+        p.plaster
+            .cuboid(Vec3::new(x1 - 1.6, cy - oy, oz1), Vec3::new(x1, cy + oy, c));
+        p.plaster.cuboid(
+            Vec3::new(x1 - 1.8, cy - oy - 0.3, f),
+            Vec3::new(x1, cy + oy + 0.3, oz0),
+        ); // hearth
+           // Sooty back and sides of the opening.
+        p.plaster.with_tint(Vec3::new(0.1, 0.08, 0.07));
+        p.plaster.cuboid(
+            Vec3::new(x1 - 0.4, cy - oy, oz0),
+            Vec3::new(x1, cy + oy, oz1),
+        );
+        p.plaster.with_tint(Vec3::ONE);
+        // Mantel and hearth.
+        p.wood.with_tint(Vec3::new(0.4, 0.26, 0.15));
+        p.wood.cuboid(
+            Vec3::new(x1 - 2.0, cy - half - 0.2, f + 3.2),
+            Vec3::new(x1 - 1.5, cy + half + 0.2, f + 3.5),
+        );
+        // Logs in the grate, and the fire.
+        for k in 0..3 {
+            let y = cy - 0.6 + k as f32 * 0.6;
+            p.wood.cuboid(
+                Vec3::new(x1 - 1.4, y - 0.15, f + 0.35),
+                Vec3::new(x1 - 0.5, y + 0.15, f + 0.65),
+            );
+        }
+        crate::life::ellipsoid(
+            &mut p.fire,
+            Vec3::new(x1 - 0.95, cy, f + 1.0),
+            Vec3::new(0.35, 0.8, 0.6),
+            8,
+            12,
+        );
+        crate::life::ellipsoid(
+            &mut p.fire,
+            Vec3::new(x1 - 1.0, cy + 0.4, f + 0.85),
+            Vec3::new(0.25, 0.4, 0.4),
+            6,
+            10,
+        );
+        // Log pile beside the fire.
+        p.wood.with_tint(Vec3::new(0.55, 0.38, 0.24));
+        for (k, row) in [3usize, 2, 1].into_iter().enumerate() {
+            for i in 0..row {
+                let y = cy + half + 0.5 + i as f32 * 0.45 + k as f32 * 0.22;
+                p.wood.cylinder(
+                    Vec3::new(x1 - 1.5, y, f + 0.2 + k as f32 * 0.4),
+                    0.2,
+                    0.2,
+                    0.0001,
+                    10,
+                    true,
+                );
+                p.wood.cuboid(
+                    Vec3::new(x1 - 1.5, y - 0.2, f + k as f32 * 0.4),
+                    Vec3::new(x1 - 0.2, y + 0.2, f + 0.4 + k as f32 * 0.4),
+                );
+            }
+        }
+        // A woven rug and a sheepskin by the fire.
+        p.fabric.with_tint(Vec3::new(0.6, 0.25, 0.15));
+        p.fabric
+            .cuboid(Vec3::new(-3.6, -7.5, f), Vec3::new(3.6, -1.7, f + 0.04));
+        p.fabric.with_tint(Vec3::new(0.92, 0.9, 0.84));
+        crate::life::ellipsoid(
+            &mut p.fabric,
+            Vec3::new(x1 - 3.4, cy, f),
+            Vec3::new(1.2, 1.6, 0.12),
+            6,
+            14,
+        );
+        p.fabric.with_tint(Vec3::ONE);
+        p.wood.with_tint(Vec3::ONE);
+    }
+
+    /// Train: facing bench seats, luggage racks, little wall lamps.
+    fn train(&self, p: &mut Parts) {
+        let f = self.floor_z;
+        let (x0, x1) = (self.x_min, self.x_max);
+        let y1 = self.y_max;
+        // The bench seat across the carriage, facing the reader.
+        p.fabric.with_tint(Vec3::new(0.18, 0.28, 0.5));
+        p.fabric.cuboid(
+            Vec3::new(x0 + 0.3, -8.8, f + 1.3),
+            Vec3::new(x1 - 0.3, -6.4, f + 1.9),
+        );
+        p.fabric.cuboid(
+            Vec3::new(x0 + 0.3, -8.8, f + 1.9),
+            Vec3::new(x1 - 0.3, -8.2, f + 5.2),
+        );
+        // Luggage racks above the window wall and the opposite wall.
+        p.metal.with_tint(Vec3::new(0.7, 0.7, 0.72));
+        for y in [y1 - 1.1, -8.4] {
+            p.metal.cuboid(
+                Vec3::new(x0 + 0.2, y - 0.5, self.ceiling_z - 1.4),
+                Vec3::new(x1 - 0.2, y + 0.5, self.ceiling_z - 1.35),
+            );
+            for k in 0..9 {
+                let x = x0 + 0.4 + k as f32 * (x1 - x0 - 0.8) / 8.0;
+                p.metal.cuboid(
+                    Vec3::new(x - 0.02, y - 0.5, self.ceiling_z - 1.4),
+                    Vec3::new(x + 0.02, y + 0.5, self.ceiling_z - 1.1),
+                );
+            }
+        }
+        // A suitcase on the rack.
+        p.fabric.with_tint(Vec3::new(0.45, 0.25, 0.12));
+        p.fabric.cuboid(
+            Vec3::new(1.5, -8.8, self.ceiling_z - 1.35),
+            Vec3::new(3.6, -8.0, self.ceiling_z - 0.6),
+        );
+        // Wall lamps.
+        for x in [x0 + 0.05, x1 - 0.25] {
+            crate::life::ellipsoid(
+                &mut p.ceiling_glow,
+                Vec3::new(x + 0.1, -2.0, f + 6.2),
+                Vec3::new(0.12, 0.25, 0.25),
+                6,
+                10,
+            );
+        }
+        // Floor runner.
+        p.fabric.with_tint(Vec3::new(0.35, 0.12, 0.12));
+        p.fabric
+            .cuboid(Vec3::new(-1.6, self.y_min, f), Vec3::new(1.6, y1, f + 0.04));
+        p.fabric.with_tint(Vec3::ONE);
+        p.metal.with_tint(Vec3::ONE);
     }
 
     /// Small props: mug, stack of books and a pencil pot on the desk, plant on the sill, door.
@@ -656,20 +1126,36 @@ mod tests {
 
     #[test]
     fn builds_all_materials_with_valid_meshes() {
-        let r = RoomLayout::new(&BookGeometry::new(0.75, 100, 0.5));
-        let parts = r.build();
-        assert_eq!(parts.len(), RoomMaterial::ALL.len());
-        for (m, mesh) in &parts {
-            assert!(!mesh.indices.is_empty(), "{m:?}");
-            assert!(mesh
-                .indices
-                .iter()
-                .all(|&i| (i as usize) < mesh.vertices.len()));
-            assert!(mesh.vertices.iter().all(|v| v
-                .pos
-                .iter()
-                .chain(&v.normal)
-                .all(|f| f.is_finite())));
+        for theme in RoomTheme::ALL {
+            let r = RoomLayout::new(&BookGeometry::new(0.75, 100, 0.5)).with_theme(theme);
+            let parts = r.build();
+            // Every room has all the materials, except that only the cabin has a fire.
+            let has_fire = parts.iter().any(|(m, _)| *m == RoomMaterial::Fire);
+            assert_eq!(has_fire, theme == RoomTheme::Cabin, "{theme:?}");
+            assert_eq!(
+                parts.len(),
+                RoomMaterial::ALL.len() - usize::from(!has_fire),
+                "{theme:?}"
+            );
+            let (min, max) = (r.inner_min(), r.inner_max());
+            for p in [r.head, r.lamp_pos, r.ceiling_light] {
+                assert!(
+                    p.cmpge(min).all() && p.cmple(max).all(),
+                    "{theme:?}: {p} outside"
+                );
+            }
+            for (m, mesh) in &parts {
+                assert!(!mesh.indices.is_empty(), "{m:?}");
+                assert!(mesh
+                    .indices
+                    .iter()
+                    .all(|&i| (i as usize) < mesh.vertices.len()));
+                assert!(mesh.vertices.iter().all(|v| v
+                    .pos
+                    .iter()
+                    .chain(&v.normal)
+                    .all(|f| f.is_finite())));
+            }
         }
     }
 }

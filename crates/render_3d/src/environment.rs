@@ -163,6 +163,7 @@ pub struct EnvSettings {
     pub season: SeasonSetting,
     /// The cat asleep on the windowsill.
     pub cat: bool,
+    pub theme: crate::room::RoomTheme,
 }
 
 impl Default for EnvSettings {
@@ -179,6 +180,7 @@ impl Default for EnvSettings {
             dark_ink: false,
             season: SeasonSetting::Auto,
             cat: true,
+            theme: crate::room::RoomTheme::Bedroom,
         }
     }
 }

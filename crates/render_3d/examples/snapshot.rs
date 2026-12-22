@@ -221,6 +221,78 @@ fn main() {
             None,
         ),
         (
+            "t_library_window",
+            21.0,
+            Weather::Clear,
+            true,
+            true,
+            Pose::Look(0.0, 0.05),
+            None,
+        ),
+        (
+            "t_library_room",
+            21.0,
+            Weather::Clear,
+            true,
+            true,
+            Pose::Look(2.4, -0.2),
+            None,
+        ),
+        (
+            "t_cafe_window",
+            20.0,
+            Weather::Rain,
+            true,
+            true,
+            Pose::Look(0.0, 0.05),
+            None,
+        ),
+        (
+            "t_cafe_room",
+            20.0,
+            Weather::Rain,
+            true,
+            true,
+            Pose::Look(2.4, -0.2),
+            None,
+        ),
+        (
+            "t_cabin_window",
+            19.0,
+            Weather::Snow,
+            true,
+            true,
+            Pose::Look(0.0, 0.05),
+            None,
+        ),
+        (
+            "t_cabin_room",
+            19.0,
+            Weather::Snow,
+            true,
+            true,
+            Pose::Look(2.4, -0.2),
+            None,
+        ),
+        (
+            "t_train_window",
+            13.0,
+            Weather::Clear,
+            true,
+            true,
+            Pose::Look(0.0, 0.05),
+            None,
+        ),
+        (
+            "t_train_room",
+            13.0,
+            Weather::Clear,
+            true,
+            true,
+            Pose::Look(2.4, -0.2),
+            None,
+        ),
+        (
             "11_closed_book",
             15.0,
             Weather::Clear,
@@ -323,6 +395,13 @@ fn main() {
             0.0
         };
         let closed = cover_angle > 0.0;
+        let theme = render_3d::room::RoomTheme::ALL
+            .into_iter()
+            .find(|t| name.contains(t.key()))
+            .filter(|_| name.starts_with("t_"))
+            .unwrap_or_default();
+        let theme_room = room.with_theme(theme);
+        camera.set_bounds(theme_room.inner_min(), theme_room.inner_max());
         let settings = EnvSettings {
             follow_clock: false,
             hour,
@@ -364,7 +443,7 @@ fn main() {
             marks: &marks,
             camera: &camera,
             env: &params,
-            room: &room,
+            room: &theme_room,
             geometry: if closed {
                 BookGeometry::new(DemoRasterizer::ASPECT, 40, 0.0)
             } else {

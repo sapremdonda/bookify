@@ -1,7 +1,7 @@
 //! Room environment settings: persistence in the library and HUD conversions.
 
 use book_state::Library;
-use render_3d::{EnvSettings, SeasonSetting, Weather};
+use render_3d::{EnvSettings, RoomTheme, SeasonSetting, Weather};
 use ui_hud::RoomControls;
 
 /// Local time of day in hours (0..24).
@@ -40,6 +40,10 @@ pub fn to_controls(s: &EnvSettings) -> RoomControls {
             .position(|v| *v == s.season)
             .unwrap_or(0),
         cat: s.cat,
+        theme: RoomTheme::ALL
+            .iter()
+            .position(|v| *v == s.theme)
+            .unwrap_or(0),
     }
 }
 
@@ -59,6 +63,7 @@ pub fn from_controls(c: &RoomControls) -> EnvSettings {
             .copied()
             .unwrap_or_default(),
         cat: c.cat,
+        theme: RoomTheme::ALL.get(c.theme).copied().unwrap_or_default(),
     }
 }
 
@@ -83,6 +88,9 @@ pub fn load(lib: &Library) -> EnvSettings {
             .and_then(|v| SeasonSetting::from_key(&v))
             .unwrap_or(d.season),
         cat: b("cat", d.cat),
+        theme: get("theme")
+            .and_then(|v| RoomTheme::from_key(&v))
+            .unwrap_or(d.theme),
     }
 }
 
@@ -100,6 +108,7 @@ pub fn save(lib: &Library, s: &EnvSettings) {
         ("dark_ink", bit(s.dark_ink).to_string()),
         ("season", s.season.key().to_string()),
         ("cat", bit(s.cat).to_string()),
+        ("theme", s.theme.key().to_string()),
     ];
     for (k, v) in pairs {
         if let Err(e) = lib.set_setting(&format!("room.{k}"), &v) {
@@ -128,6 +137,7 @@ mod tests {
             dark_ink: true,
             season: SeasonSetting::Autumn,
             cat: false,
+            theme: RoomTheme::Train,
         };
         save(&lib, &s);
         assert_eq!(load(&lib), s);

@@ -264,6 +264,18 @@ The book sits on a desk in front of a window. Behind you are a bed, a bookshelf 
 * **Lighting:** the desk lamp is a spotlight aimed at the book; the ceiling light lights the whole room.
 * **Exposure** adapts to the light on the page, so it stays readable in bright sun and by lamplight at night.
 
+### Where you read
+
+🏠 Room → *Where you read* moves the desk to another room. Each has its own furniture, view and sounds:
+
+* **Bedroom:** the original study bedroom, with the bookshelf of recent books.
+* **Library:** oak panelling and green walls, floor-to-ceiling shelves, a leather armchair and a globe. Your recent books are on the shelf here too.
+* **Café:** terracotta walls and a tiled counter with an espresso machine, little round tables under pendant lights, a street of shops and flats outside, and the murmur of other customers with the odd clink of a cup.
+* **Cabin:** log walls, a crackling fire in a stone fireplace, a sheepskin rug, pine forest and snow-capped mountains outside.
+* **Train:** a carriage with a bench seat opposite, luggage racks and wall lamps; fields, hills and telegraph poles rush past the window to the rumble and clack of the rails.
+
+Everything is still generated in code (no model files), and all the sounds are synthesised.
+
 ### Room life
 
 * **Seasons** follow the calendar (or pick one in 🏠 Room): long, high summer days and short, low winter ones; green hills in spring and summer, russet in autumn, snow lying in winter; autumn leaves and spring blossom drift past on dry days.
@@ -322,7 +334,7 @@ The schema is versioned with `PRAGMA user_version` (append to `MIGRATIONS` in `l
 ## Development
 
 ```bash
-cargo test --workspace                 # 96 unit tests: spreads, SQLite, study, cache, mips, engine, EPUB/CBZ, typesetter, text, curl, turn FSM, camera, room, environment, sound, HUD, updater
+cargo test --workspace                 # 112 unit tests: spreads, SQLite, study, cache, mips, engine, EPUB/CBZ, typesetter, text, curl, turn FSM, camera, room, environment, sound, HUD, updater
 cargo clippy --workspace --all-targets
 
 # PDF pipeline without a GPU: prints metadata + outline, writes page.ppm

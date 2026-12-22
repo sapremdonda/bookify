@@ -81,7 +81,18 @@ pub struct RoomControls {
     /// 0 by the calendar, 1 spring, 2 summer, 3 autumn, 4 winter.
     pub season: usize,
     pub cat: bool,
+    /// Index into `ROOM_THEMES`.
+    pub theme: usize,
 }
+
+/// Rooms, in `RoomControls::theme` order.
+pub const ROOM_THEMES: [&str; 5] = [
+    "🏠 Bedroom",
+    "📚 Library",
+    "☕ Café",
+    "🌲 Cabin",
+    "🚆 Train",
+];
 
 /// Season choices, in `RoomControls::season` order.
 pub const SEASONS: [&str; 5] = ["By the calendar", "Spring", "Summer", "Autumn", "Winter"];
@@ -110,6 +121,7 @@ impl Default for RoomControls {
             dark_ink: false,
             season: 0,
             cat: true,
+            theme: 0,
         }
     }
 }
@@ -313,6 +325,9 @@ pub struct Hud {
     pub cards_open: bool,
     card_revealed: bool,
     city_input: Option<String>,
+    /// Where panels start: just below the top bar (it wraps onto more rows in narrow
+    /// windows or at large UI sizes).
+    top_bar_bottom: f32,
 }
 
 /// How panels are drawn this frame (set once at the start of [`Hud::ui`]).
@@ -359,6 +374,7 @@ impl Hud {
         Self {
             visible: true,
             shelf_open: true,
+            top_bar_bottom: 60.0,
             ..Default::default()
         }
     }
@@ -532,7 +548,7 @@ impl Hud {
     }
 
     fn top_bar(&mut self, ctx: &egui::Context, model: &HudModel<'_>, actions: &mut Vec<HudAction>) {
-        egui::Area::new(egui::Id::unique("hud_top_bar"))
+        let shown = egui::Area::new(egui::Id::unique("hud_top_bar"))
             .anchor(Align2::LEFT_TOP, Vec2::new(10.0, 10.0))
             .show(ctx, |ui| {
                 overlay_frame(model.night).show(ui, |ui| {
@@ -627,6 +643,10 @@ impl Hud {
                     });
                 });
             });
+        let layer = shown.response.layer_id;
+        if let Some(rect) = ctx.memory(|m| m.area_rect(layer.id)) {
+            self.top_bar_bottom = rect.bottom() + 8.0;
+        }
     }
 
     fn bottom_bar(
@@ -716,7 +736,7 @@ impl Hud {
     ) {
         let mut open = self.sidebar_open;
         egui::Window::new("Reading tools")
-            .anchor(Align2::RIGHT_TOP, Vec2::new(-10.0, 60.0))
+            .anchor(Align2::RIGHT_TOP, Vec2::new(-10.0, self.top_bar_bottom))
             .default_width(300.0)
             .default_size(Vec2::new(300.0, 460.0))
             .resizable(true)
@@ -1123,13 +1143,23 @@ impl Hud {
         let mut open = self.room_open;
         let mut r = model.room;
         egui::Window::new("🏠 Room")
-            .anchor(Align2::LEFT_TOP, Vec2::new(10.0, 60.0))
+            .anchor(Align2::LEFT_TOP, Vec2::new(10.0, self.top_bar_bottom))
             .default_width(280.0)
             .collapsible(false)
             .resizable(false)
             .frame(overlay_frame(model.night))
             .open(&mut open)
             .show(ctx, |ui| {
+                // Scroll rather than grow past the bottom of the window.
+                let max_h = (ctx.content_rect().height() - self.top_bar_bottom - 60.0).max(200.0);
+                egui::ScrollArea::vertical().max_height(max_h).min_scrolled_height(max_h.min(560.0)).show(ui, |ui| {
+                ui.label(RichText::new("Where you read").strong());
+                ui.horizontal_wrapped(|ui| {
+                    for (i, name) in ROOM_THEMES.iter().enumerate() {
+                        ui.selectable_value(&mut r.theme, i, *name);
+                    }
+                });
+                ui.separator();
                 let h = model.sky_hour;
                 ui.label(
                     RichText::new(format!(
@@ -1269,6 +1299,7 @@ impl Hud {
                 if ui.button(look).clicked() {
                     actions.push(HudAction::ToggleLookAround);
                 }
+                });
             });
         self.room_open = open;
         if r != model.room {

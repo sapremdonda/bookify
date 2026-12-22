@@ -135,7 +135,7 @@ impl Hud {
     ) {
         let f = &study.focus;
         egui::Window::new("⏱ Focus timer")
-            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 60.0))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, self.top_bar_bottom))
             .resizable(false)
             .collapsible(false)
             .frame(overlay_frame(night))
@@ -194,7 +194,7 @@ impl Hud {
     pub(super) fn stats_panel(&mut self, ctx: &egui::Context, night: bool, study: &StudyView<'_>) {
         let s = &study.stats;
         egui::Window::new("📊 Reading statistics")
-            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 60.0))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, self.top_bar_bottom))
             .default_width(320.0)
             .resizable(false)
             .collapsible(false)

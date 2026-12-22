@@ -736,7 +736,7 @@ impl BookRenderer {
             sky_horizon: v4(e.sky_horizon, e.fog),
             weather: [e.rain, e.snow, e.season, e.ground_snow],
             ambient: v4(e.ambient, 0.55),
-            window_light: v4(e.window_light, 0.0),
+            window_light: v4(e.window_light, r.theme.id()),
             window_rect: [w.x0, w.x1, w.z0, w.z1],
             window_misc: [w.y, exposure(e, r), self.detail, e.dark_ink],
             lamp_pos: v4(r.lamp_pos, e.lamp),

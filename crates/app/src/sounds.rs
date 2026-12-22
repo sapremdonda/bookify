@@ -29,12 +29,23 @@ pub fn ambience(env: &Environment) -> Ambience {
     let quiet_weather = (1.0 - p.rain).max(0.0)
         * (1.0 - p.snow * 0.8)
         * if w == Weather::Storm { 0.0 } else { 1.0 };
+    let theme = env.settings.theme;
+    let on = |t: render_3d::RoomTheme| if theme == t { 1.0 } else { 0.0 };
+    // On a moving train the outdoors is mostly drowned out.
+    let outdoors = if theme == render_3d::RoomTheme::Train {
+        0.35
+    } else {
+        1.0
+    };
     Ambience {
+        rails: on(render_3d::RoomTheme::Train),
+        fire: on(render_3d::RoomTheme::Cabin),
+        cafe: on(render_3d::RoomTheme::Cafe),
         rain: p.rain,
         wind,
-        crickets: (night * quiet_weather * if w == Weather::Snow { 0.0 } else { 1.0 })
+        crickets: (night * quiet_weather * if w == Weather::Snow { 0.0 } else { 1.0 } * outdoors)
             .clamp(0.0, 1.0),
-        birds: (day * dawn_chorus * quiet_weather * (1.0 - p.fog * 0.5)).clamp(0.0, 1.0),
+        birds: (day * dawn_chorus * quiet_weather * (1.0 - p.fog * 0.5) * outdoors).clamp(0.0, 1.0),
     }
 }
 

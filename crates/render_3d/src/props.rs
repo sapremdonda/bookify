@@ -193,6 +193,9 @@ pub struct ShelfBook {
 
 /// Boxes (min, max) of the recent books, left to right on their shelf.
 pub fn shelf_boxes(room: &RoomLayout, books: &[ShelfBook]) -> Vec<(Vec3, Vec3)> {
+    if !room.has_shelf() {
+        return Vec::new();
+    }
     let s = room.recent_shelf();
     let mut y = s.y_start;
     let mut out = Vec::new();

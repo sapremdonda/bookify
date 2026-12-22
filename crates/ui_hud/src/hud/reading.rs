@@ -120,7 +120,7 @@ impl Hud {
     ) {
         let mut open = self.search_open;
         egui::Window::new("Search")
-            .anchor(Align2::LEFT_TOP, Vec2::new(10.0, 60.0))
+            .anchor(Align2::LEFT_TOP, Vec2::new(10.0, self.top_bar_bottom))
             .default_width(320.0)
             .default_height(360.0)
             .resizable(true)

@@ -546,7 +546,9 @@ mod tests {
     fn render(station: Station, secs: f32) -> Vec<[f32; 2]> {
         let mut r = Radio::new(16_000);
         r.set_station(station);
-        (0..(16_000.0 * secs) as usize).map(|_| r.next_frame()).collect()
+        (0..(16_000.0 * secs) as usize)
+            .map(|_| r.next_frame())
+            .collect()
     }
 
     #[test]

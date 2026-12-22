@@ -35,5 +35,5 @@ pub use quality::{GpuClass, QualityGovernor, QualityLevel, QualitySetting};
 pub use renderer::{
     BookRenderer, BookScene, MarkKind, PageMark, PageSlot, TurningSheet, MAX_MARKS,
 };
-pub use room::RoomLayout;
+pub use room::{RoomLayout, RoomTheme};
 pub use texture_cache::TextureCache;

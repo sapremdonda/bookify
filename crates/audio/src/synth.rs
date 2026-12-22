@@ -24,6 +24,12 @@ pub struct Ambience {
     pub wind: f32,
     pub crickets: f32,
     pub birds: f32,
+    /// Train carriage: rumble and the clack of the rail joints.
+    pub rails: f32,
+    /// Cabin: a crackling log fire.
+    pub fire: f32,
+    /// Café: soft murmur of other people and the odd clink of a cup.
+    pub cafe: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -125,6 +131,96 @@ impl Brown {
     fn next(&mut self, white: f32) -> f32 {
         self.y = (self.y + white * 0.02) * 0.998;
         self.y * 3.5
+    }
+}
+
+// ------------------------------------------------------------------ room beds
+
+/// Continuous indoor sounds for the room themes (all synthesised).
+#[derive(Default)]
+struct Beds {
+    // Train.
+    rumble: [OnePole; 2],
+    rail_t: f32,
+    clack_env: f32,
+    clack_lp: OnePole,
+    // Fire.
+    roar: [OnePole; 2],
+    pop_env: f32,
+    pop_wait: f32,
+    pop_hp: OnePole,
+    // Café.
+    murmur: [OnePole; 3],
+    murmur_t: f32,
+    clink_t: f32,
+    clink_f: f32,
+    clink_wait: f32,
+}
+
+impl Beds {
+    fn next(&mut self, a: &Ambience, rng: &mut Rng, sr: f32, dt: f32) -> [f32; 2] {
+        let mut out = [0.0f32; 2];
+        if a.rails > 0.001 {
+            // Low rumble…
+            let r0 = self.rumble[0].lp(rng.next(), 90.0, sr);
+            let r = self.rumble[1].lp(r0, 70.0, sr) * 2.2;
+            // …and the da-dum of the bogies over each rail joint (two axles, ~1.1 s).
+            self.rail_t += dt;
+            let period = 1.1;
+            if self.rail_t >= period {
+                self.rail_t -= period;
+            }
+            let hits = [0.0, 0.13, 0.55, 0.68];
+            if hits.iter().any(|h| (self.rail_t - h).abs() < dt * 0.5) {
+                self.clack_env = 1.0;
+            }
+            self.clack_env *= 1.0 - dt * 28.0;
+            let clack = self.clack_lp.lp(rng.next(), 400.0, sr) * self.clack_env * 1.6;
+            let v = (r + clack) * a.rails * 0.5;
+            out[0] += v;
+            out[1] += v * 0.95;
+        }
+        if a.fire > 0.001 {
+            let f0 = self.roar[0].lp(rng.next(), 250.0, sr);
+            let roar = self.roar[1].lp(f0, 180.0, sr) * 1.2;
+            self.pop_wait -= dt;
+            if self.pop_wait <= 0.0 {
+                self.pop_wait = rng.range(0.03, 0.6);
+                self.pop_env = rng.range(0.3, 1.0);
+            }
+            self.pop_env *= 1.0 - dt * 160.0;
+            let pop = self.pop_hp.hp(rng.next(), 1500.0, sr) * self.pop_env;
+            let v = (roar + pop * 0.5) * a.fire * 0.45;
+            // The fireplace is to the reader's right.
+            out[0] += v * 0.6;
+            out[1] += v;
+        }
+        if a.cafe > 0.001 {
+            // Murmur: speech-band noise swelling and fading like distant conversation.
+            self.murmur_t += dt;
+            let n = rng.next();
+            let hi = self.murmur[1].lp(n, 1100.0, sr);
+            let band = hi - self.murmur[0].lp(n, 250.0, sr);
+            let swell = 0.55
+                + 0.25 * (self.murmur_t * 0.9).sin()
+                + 0.2 * (self.murmur_t * 2.3 + 1.0).sin() * (self.murmur_t * 0.37).sin();
+            let voice = self.murmur[2].lp(band * swell, 900.0, sr) * 0.9;
+            // Clinks: a short high ring now and then.
+            self.clink_wait -= dt;
+            if self.clink_wait <= 0.0 {
+                self.clink_wait = rng.range(2.0, 9.0);
+                self.clink_t = 0.0;
+                self.clink_f = rng.range(2600.0, 4200.0);
+            }
+            self.clink_t += dt;
+            let clink = (self.clink_t * self.clink_f * std::f32::consts::TAU).sin()
+                * (-self.clink_t * 30.0).exp()
+                * 0.05;
+            let v = voice * a.cafe * 0.6;
+            out[0] += v + clink * a.cafe;
+            out[1] += v * 0.9 + clink * a.cafe * 0.6;
+        }
+        out
     }
 }
 
@@ -402,6 +498,8 @@ pub struct Synth {
     wind_loop: Option<LoopPlayer>,
     cricket_loop: Option<LoopPlayer>,
     bird_loop: Option<LoopPlayer>,
+    /// Indoor sound beds for the room themes.
+    beds: Beds,
     /// Background music (indoors, dry).
     pub radio: crate::radio::Radio,
     pub radio_volume: f32,
@@ -445,6 +543,7 @@ impl Synth {
             wind_loop: None,
             cricket_loop: None,
             bird_loop: None,
+            beds: Beds::default(),
             radio: crate::radio::Radio::new(sample_rate),
             radio_volume: 0.5,
         }
@@ -633,6 +732,9 @@ impl Synth {
             self.level.wind += (self.target.wind - self.level.wind) * k;
             self.level.crickets += (self.target.crickets - self.level.crickets) * k;
             self.level.birds += (self.target.birds - self.level.birds) * k;
+            self.level.rails += (self.target.rails - self.level.rails) * k;
+            self.level.fire += (self.target.fire - self.level.fire) * k;
+            self.level.cafe += (self.target.cafe - self.level.cafe) * k;
             let goal = if self.muted {
                 0.0
             } else {
@@ -645,6 +747,9 @@ impl Synth {
             let music = self.radio.next_frame();
             in_l += music[0] * self.radio_volume;
             in_r += music[1] * self.radio_volume;
+            let bed = self.beds.next(&self.level, &mut self.rng, sr, dt);
+            in_l += bed[0];
+            in_r += bed[1];
 
             // Rain hiss + droplets.
             let rain = self.level.rain;
@@ -843,6 +948,9 @@ mod tests {
             wind: 1.0,
             crickets: 1.0,
             birds: 1.0,
+            rails: 1.0,
+            fire: 1.0,
+            cafe: 1.0,
         });
         s.muted = true;
         let buf = run(&mut s, 2.0);
@@ -857,6 +965,9 @@ mod tests {
             wind: 0.6,
             crickets: 1.0,
             birds: 1.0,
+            rails: 1.0,
+            fire: 1.0,
+            cafe: 1.0,
         });
         s.trigger(Sfx::PageTurn);
         s.trigger(Sfx::Switch { on: true });

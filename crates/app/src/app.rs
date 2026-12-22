@@ -188,7 +188,8 @@ impl App {
         });
         log::info!("library: {}", db_path.display());
 
-        let room = RoomLayout::new(&BookGeometry::new(0.75, 60, 0.5));
+        let room = RoomLayout::new(&BookGeometry::new(0.75, 60, 0.5))
+            .with_theme(crate::room_settings::load(&library).theme);
         let prefs = crate::prefs::Prefs::load(&library);
         let (volume, muted) = crate::sounds::load_settings(&library);
         let audio = if options.sound {
@@ -487,7 +488,19 @@ impl App {
             }
             self.env.settings = s;
             crate::room_settings::save(&self.library, &s);
+            if s.theme != old.theme {
+                self.set_theme(s.theme);
+            }
         }
+    }
+
+    /// Move to another room: rebuild it and keep the camera inside its walls.
+    fn set_theme(&mut self, theme: render_3d::RoomTheme) {
+        self.room = RoomLayout::new(&BookGeometry::new(0.75, 60, 0.5)).with_theme(theme);
+        self.camera
+            .set_bounds(self.room.inner_min(), self.room.inner_max());
+        self.camera.set_head(self.room.head);
+        self.shelf_hover = None;
     }
 
     // ------------------------------------------------------------------ HUD actions
@@ -1026,7 +1039,11 @@ impl App {
     /// The cat and the steam move slowly; they get a few frames a second, and none at
     /// the lowest quality (to save power on weak PCs).
     fn life_animating(&self) -> bool {
-        !self.low_quality() && (self.env.settings.cat || self.tea_heat() > 0.01)
+        let moving_room = matches!(
+            self.env.settings.theme,
+            render_3d::RoomTheme::Train | render_3d::RoomTheme::Cabin
+        );
+        !self.low_quality() && (self.env.settings.cat || self.tea_heat() > 0.01 || moving_room)
     }
 
     /// Start a live weather fetch when one is due.
