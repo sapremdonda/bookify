@@ -54,6 +54,15 @@ Every push to `main` triggers `.github/workflows/release.yml`. It runs the tests
 
 To build the installer locally, install [Inno Setup 6](https://jrsoftware.org/isdl.php) (`winget install JRSoftware.InnoSetup`) and run `scripts\package-windows.ps1`. The installer script is `installer/bookify.iss`. The icon and wizard images come from `assets/make_art.py`.
 
+### If Windows warns about Bookify
+
+Bookify isn't code-signed, so Windows has no publisher or download history to go on, and a new build can trip SmartScreen ("Windows protected your PC") or a machine-learning Defender detection (names ending in `!ml`, such as `Wacatac`). Every release is built from this repository's source by the GitHub Actions workflow, and its SHA-256 is checked by the updater.
+
+* **SmartScreen:** click *More info* → *Run anyway*.
+* **Defender quarantine:** in *Windows Security → Protection history*, choose the item and *Restore*. Then report it as a false positive at <https://www.microsoft.com/en-us/wdsi/filesubmission> (*Home customer*, *Incorrectly detected as malware*). Microsoft usually clears it within a day or two.
+
+To help avoid false alarms, the app never starts helper processes: read-aloud talks to the Windows speech engine directly.
+
 ### Automatic updates
 
 While Bookify is open it checks for a new release every 5 seconds. Each check is a single lightweight request to `github.com/<repo>/releases/latest`, which redirects to the newest tag; it does not use GitHub's REST API, so it doesn't run into the 60-requests-per-hour anonymous API limit. The API is called once per new release, to get the download details. If GitHub or the network has trouble, checks back off to at most every 5 minutes and recover automatically.

@@ -35,6 +35,10 @@ serde_json.workspace = true
 log.workspace = true
 env_logger.workspace = true
 
+# Read aloud through the Windows speech engine (SAPI), called directly.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_Media_Speech", "Win32_System_Com", "Win32_Foundation"] }
+
 # Embeds the icon + version info into bookify.exe (only when building on Windows).
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1.34"

@@ -339,6 +339,7 @@ dependencies = [
  "updater",
  "ureq",
  "wgpu",
+ "windows",
  "winit",
  "winresource",
 ]
